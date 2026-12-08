@@ -7,7 +7,7 @@ import {defineConfig} from 'vite';
 const packageJson = JSON.parse(
   fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')
 ) as {version?: string};
-const appVersion = packageJson.version ?? '0.1.0';
+const appVersion = packageJson.version ?? '0.2.0';
 
 export default defineConfig(() => {
   return {

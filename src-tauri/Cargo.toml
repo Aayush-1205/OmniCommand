@@ -1,6 +1,6 @@
 [package]
 name = "omnicommand"
-version = "0.1.0"
+version = "0.2.0"
 description = "Minimalist Windows desktop AI-powered command runner, project workspace, and headless execution tracker."
 authors = ["OmniCommand Contributors"]
 license = "MIT"
