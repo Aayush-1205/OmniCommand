@@ -90,6 +90,14 @@ export function evaluateToolPolicy(params: {
     };
   }
 
+  // 3b. Multi-step command sequences evaluate per-step guardrails inside tools.ts and require approval
+  if (toolName === "run_command_sequence") {
+    return {
+      decision: "ask",
+      reason: "Multi-step command sequences require reviewing all steps before running.",
+    };
+  }
+
   // 4. Execution tools: run hard destructive blocklist first on the final interpolated command (non-bypassable)
   const targetCommand =
     resolvedCommandText ??

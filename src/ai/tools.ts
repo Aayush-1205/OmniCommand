@@ -8,6 +8,7 @@ import type {
   EngineType,
   ExecutionRecord,
   ExportedProjectTemplate,
+  LaunchMode,
   OptionChoiceItem,
   OptionPromptResponse,
   Project,
@@ -70,6 +71,7 @@ export interface ToolExecutionContext {
     alias: string;
     command: string;
     engine: EngineType;
+    launchMode?: LaunchMode;
     riskLevel: RiskLevel;
     runPolicy: RunPolicy;
     aiAllowed: boolean;
@@ -82,6 +84,7 @@ export interface ToolExecutionContext {
       alias: string;
       command: string;
       engine: EngineType;
+      launchMode?: LaunchMode;
       riskLevel: RiskLevel;
       runPolicy: RunPolicy;
       aiAllowed: boolean;
@@ -100,6 +103,8 @@ export interface ToolExecutionContext {
     commandId: string | null;
     projectId: string | null;
     triggeredBy: "ai";
+    launchMode?: LaunchMode;
+    tabTitle?: string;
   }) => Promise<ExecutionRecord>;
   waitForExecution: (executionId: string) => Promise<ExecutionRecord>;
   requestApproval: (req: {
@@ -425,6 +430,7 @@ export async function executeOmniTool(
               .replace(/[^a-z0-9]+/g, "-"),
           command: item.command.trim(),
           engine: item.engine ?? parsed.defaultEngine,
+          launchMode: item.launchMode,
           riskLevel: item.riskLevel,
           runPolicy: item.runPolicy,
           aiAllowed: item.aiAllowed,
@@ -676,6 +682,7 @@ export async function executeOmniTool(
           alias: parsed.alias ?? parsed.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
           command: parsed.command,
           engine: parsed.engine,
+          launchMode: parsed.launchMode,
           riskLevel: parsed.riskLevel,
           runPolicy: parsed.runPolicy,
           aiAllowed: parsed.aiAllowed,
@@ -741,6 +748,7 @@ export async function executeOmniTool(
               .replace(/[^a-z0-9]+/g, "-"),
           command: item.command.trim(),
           engine: item.engine,
+          launchMode: item.launchMode,
           riskLevel: item.riskLevel,
           runPolicy: item.runPolicy,
           aiAllowed: item.aiAllowed,
@@ -877,6 +885,7 @@ export async function executeOmniTool(
           alias: parsed.alias,
           command: parsed.command,
           engine: parsed.engine,
+          launchMode: parsed.launchMode,
           riskLevel: parsed.riskLevel,
           runPolicy: parsed.runPolicy,
           aiAllowed: parsed.aiAllowed,
@@ -1042,6 +1051,8 @@ export async function executeOmniTool(
           commandId: cmd.id,
           projectId: cmd.projectId,
           triggeredBy: "ai",
+          launchMode: cmd.launchMode,
+          tabTitle: cmd.name,
         });
 
         ctx.onCompletionEvent?.({
@@ -1146,6 +1157,7 @@ export async function executeOmniTool(
           commandId: null,
           projectId: freshState.selectedProjectId,
           triggeredBy: "ai",
+          launchMode: parsed.launchMode,
         });
 
         ctx.onCompletionEvent?.({
@@ -1495,6 +1507,8 @@ export async function executeOmniTool(
             commandId: step.commandId,
             projectId: step.projectId,
             triggeredBy: "ai",
+            launchMode: step.storedCommand?.launchMode,
+            tabTitle: step.label,
           });
           lastExecutionId = started.id;
 
@@ -1659,6 +1673,7 @@ export async function executeOmniTool(
             alias: c.alias,
             command: c.command,
             engine: c.engine,
+            ...(c.launchMode ? { launchMode: c.launchMode } : {}),
             riskLevel: c.riskLevel,
             runPolicy: c.runPolicy,
             aiAllowed: c.aiAllowed,

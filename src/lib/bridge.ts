@@ -1,19 +1,31 @@
 import type {
   AppSettings,
+  ChatSession,
+  ChatSessionsFile,
   CommandItem,
   EngineInfo,
   EngineType,
   ExecutionFinishedEvent,
   ExecutionRecord,
+  FocusStudioEvent,
   GuardrailCheckResult,
+  LaunchMode,
   OutputBatchEvent,
   PathValidationResult,
   Project,
   SessionState,
+  StateChangedEvent,
   WorkspaceFileEntry,
   WorkspaceInspectionResult,
 } from "../types/omnicommand";
 import { checkCommandGuardrails, validateLocalPathClient } from "./guardrails";
+import { resolveEffectiveLaunchMode } from "./launchMode";
+import {
+  getPreviewVaultMeta,
+  getPreviewVaultSecret,
+  migrateLegacyPreviewSecrets,
+  setPreviewVaultSecret,
+} from "./vaultCrypto";
 
 declare global {
   interface Window {
@@ -34,15 +46,24 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
 }
 
+export function isLauncherWindowContext(): boolean {
+  if (typeof window === "undefined") return false;
+  const params = new URLSearchParams(window.location.search);
+  return params.get("window") === "launcher";
+}
+
 const STORAGE_KEYS = {
   projects: "omnicommand_projects_v1",
   commands: "omnicommand_commands_v1",
   settings: "omnicommand_settings_v2",
   executions: "omnicommand_executions_v1",
   session: "omnicommand_session_v1",
+  chatSessions: "omnicommand_chat_sessions_v2",
   logsPrefix: "omnicommand_log_",
-  previewKeysPrefix: "omnicommand_preview_key_",
 };
+
+const PREVIEW_SYNC_CHANNEL = "omnicommand_preview_sync_v2";
+const MAX_CHAT_SESSIONS = 50;
 
 export function createDefaultSettings(): AppSettings {
   return {
@@ -50,6 +71,7 @@ export function createDefaultSettings(): AppSettings {
     launcherShortcut: "Shift+Space",
     closeToTray: true,
     unloadWebviewOnClose: false,
+    updateMode: "ask",
     agentPermissionMode: "ask",
     activeProviderId: "gemini-default",
     commandTimeoutSec: 120,
@@ -61,8 +83,8 @@ export function createDefaultSettings(): AppSettings {
         modelId: "gemini-2.5-flash",
         baseUrl: null,
         customHeaders: null,
-        encryptedApiKey: null,
         secretStatus: "missing",
+        secretHint: null,
         secretError: null,
       },
       {
@@ -72,8 +94,8 @@ export function createDefaultSettings(): AppSettings {
         modelId: "claude-sonnet-4-20250514",
         baseUrl: null,
         customHeaders: null,
-        encryptedApiKey: null,
         secretStatus: "missing",
+        secretHint: null,
         secretError: null,
       },
       {
@@ -83,8 +105,8 @@ export function createDefaultSettings(): AppSettings {
         modelId: "gpt-4.1-mini",
         baseUrl: null,
         customHeaders: null,
-        encryptedApiKey: null,
         secretStatus: "missing",
+        secretHint: null,
         secretError: null,
       },
       {
@@ -94,8 +116,8 @@ export function createDefaultSettings(): AppSettings {
         modelId: "grok-3-mini",
         baseUrl: null,
         customHeaders: null,
-        encryptedApiKey: null,
         secretStatus: "missing",
+        secretHint: null,
         secretError: null,
       },
       {
@@ -105,8 +127,8 @@ export function createDefaultSettings(): AppSettings {
         modelId: "anthropic/claude-3.7-sonnet",
         baseUrl: "https://openrouter.ai/api/v1",
         customHeaders: null,
-        encryptedApiKey: null,
         secretStatus: "missing",
+        secretHint: null,
         secretError: null,
       },
       {
@@ -116,8 +138,8 @@ export function createDefaultSettings(): AppSettings {
         modelId: "sonar-pro",
         baseUrl: "https://api.perplexity.ai",
         customHeaders: null,
-        encryptedApiKey: null,
         secretStatus: "missing",
+        secretHint: null,
         secretError: null,
       },
       {
@@ -127,8 +149,8 @@ export function createDefaultSettings(): AppSettings {
         modelId: "glm-4.5",
         baseUrl: "https://api.z.ai/api/paas/v4",
         customHeaders: null,
-        encryptedApiKey: null,
         secretStatus: "missing",
+        secretHint: null,
         secretError: null,
       },
       {
@@ -138,8 +160,8 @@ export function createDefaultSettings(): AppSettings {
         modelId: "qwen2.5-coder:14b",
         baseUrl: "http://127.0.0.1:11434/v1",
         customHeaders: null,
-        encryptedApiKey: null,
         secretStatus: "missing",
+        secretHint: null,
         secretError: null,
       },
     ],
@@ -152,15 +174,42 @@ export function createDefaultSession(): SessionState {
     aiDrawerOpen: true,
     consoleHeight: 248,
     lastUsedGlobalBasePath: null,
+    activeChatId: null,
     chatMessages: [],
   };
 }
 
 type OutputListener = (event: OutputBatchEvent) => void;
 type FinishedListener = (event: ExecutionFinishedEvent) => void;
+type StateChangedListener = (event: StateChangedEvent) => void;
+type FocusStudioListener = (event: FocusStudioEvent) => void;
 
 const previewOutputListeners = new Set<OutputListener>();
 const previewFinishedListeners = new Set<FinishedListener>();
+const previewStateChangedListeners = new Set<StateChangedListener>();
+const previewFocusStudioListeners = new Set<FocusStudioListener>();
+
+let previewSyncChannel: BroadcastChannel | null = null;
+function getPreviewBroadcastChannel(): BroadcastChannel | null {
+  if (typeof window === "undefined" || typeof BroadcastChannel === "undefined") {
+    return null;
+  }
+  if (!previewSyncChannel) {
+    previewSyncChannel = new BroadcastChannel(PREVIEW_SYNC_CHANNEL);
+  }
+  return previewSyncChannel;
+}
+
+function broadcastPreviewStateChange(scope: string): void {
+  const evt: StateChangedEvent = { scope };
+  previewStateChangedListeners.forEach((fn) => fn(evt));
+  try {
+    getPreviewBroadcastChannel()?.postMessage({ type: "state-changed", payload: evt });
+  } catch {
+    // ignore channel errors
+  }
+}
+
 const previewRunningJobs = new Map<
   string,
   {
@@ -193,8 +242,8 @@ function safeWriteLocal(key: string, value: unknown): void {
 
 /**
  * Per-resource async FIFO write queue ensuring read-modify-write operations on
- * projects.json and commands.json are strictly serialized in both browser preview
- * and Tauri WebView2, preventing parallel tool calls from clobbering each other.
+ * projects, commands, and chat sessions are strictly serialized in both browser
+ * preview and Tauri WebView2.
  */
 function createAsyncMutex() {
   let chain: Promise<void> = Promise.resolve();
@@ -216,10 +265,24 @@ function createAsyncMutex() {
 
 const projectsWriteLock = createAsyncMutex();
 const commandsWriteLock = createAsyncMutex();
+const chatsWriteLock = createAsyncMutex();
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<T>(cmd, args);
+}
+
+function sanitizeSettingsForStorage(settings: AppSettings): AppSettings {
+  return {
+    ...settings,
+    providers: settings.providers.map((p) => {
+      // Never persist legacy encryptedApiKey in settings
+      const { encryptedApiKey: _strip, ...clean } = p as typeof p & {
+        encryptedApiKey?: string | null;
+      };
+      return clean;
+    }),
+  };
 }
 
 export const runtimeBridge = {
@@ -239,6 +302,7 @@ export const runtimeBridge = {
         return;
       }
       safeWriteLocal(STORAGE_KEYS.projects, projects);
+      broadcastPreviewStateChange("projects");
     });
   },
 
@@ -252,6 +316,7 @@ export const runtimeBridge = {
         await tauriInvoke("save_projects", { projects: next });
       } else {
         safeWriteLocal(STORAGE_KEYS.projects, next);
+        broadcastPreviewStateChange("projects");
       }
       return next;
     });
@@ -273,6 +338,7 @@ export const runtimeBridge = {
         }
       }
       safeWriteLocal(STORAGE_KEYS.projects, next);
+      broadcastPreviewStateChange("projects");
       return next;
     });
   },
@@ -291,6 +357,7 @@ export const runtimeBridge = {
         return;
       }
       safeWriteLocal(STORAGE_KEYS.commands, commands);
+      broadcastPreviewStateChange("commands");
     });
   },
 
@@ -304,6 +371,7 @@ export const runtimeBridge = {
         await tauriInvoke("save_commands", { commands: next });
       } else {
         safeWriteLocal(STORAGE_KEYS.commands, next);
+        broadcastPreviewStateChange("commands");
       }
       return next;
     });
@@ -326,6 +394,7 @@ export const runtimeBridge = {
         }
       }
       safeWriteLocal(STORAGE_KEYS.commands, next);
+      broadcastPreviewStateChange("commands");
       return next;
     });
   },
@@ -336,19 +405,45 @@ export const runtimeBridge = {
     }
     const defaults = createDefaultSettings();
     const stored = safeReadLocal<Partial<AppSettings>>(STORAGE_KEYS.settings, {});
+    const rawProviders =
+      stored.providers && stored.providers.length > 0 ? stored.providers : defaults.providers;
+
+    await migrateLegacyPreviewSecrets(rawProviders.map((p) => p.id));
+
+    const providers = rawProviders.map((p) => {
+      const { encryptedApiKey: _strip, ...clean } = p as typeof p & {
+        encryptedApiKey?: string | null;
+      };
+      const meta = getPreviewVaultMeta(clean.id);
+      if (meta.exists) {
+        return {
+          ...clean,
+          secretStatus: "configured" as const,
+          secretHint: meta.hint,
+          secretError: null,
+        };
+      }
+      return {
+        ...clean,
+        secretHint: clean.secretStatus === "configured" ? clean.secretHint ?? null : null,
+      };
+    });
+
     return {
       ...defaults,
       ...stored,
-      providers: stored.providers && stored.providers.length > 0 ? stored.providers : defaults.providers,
+      providers,
     };
   },
 
   async saveSettings(settings: AppSettings): Promise<AppSettings> {
+    const clean = sanitizeSettingsForStorage(settings);
     if (isTauriRuntime()) {
-      return tauriInvoke<AppSettings>("save_settings", { settings });
+      return tauriInvoke<AppSettings>("save_settings", { settings: clean });
     }
-    safeWriteLocal(STORAGE_KEYS.settings, settings);
-    return settings;
+    safeWriteLocal(STORAGE_KEYS.settings, clean);
+    broadcastPreviewStateChange("settings");
+    return clean;
   },
 
   async setProviderApiKey(
@@ -357,35 +452,32 @@ export const runtimeBridge = {
     options?: { allowKeylessLocal?: boolean }
   ): Promise<AppSettings> {
     if (isTauriRuntime()) {
-      return tauriInvoke<AppSettings>("set_provider_api_key", { providerId, apiKey });
+      return tauriInvoke<AppSettings>("set_provider_api_key", {
+        providerId,
+        apiKey,
+        allowKeylessLocal: Boolean(options?.allowKeylessLocal),
+      });
     }
     const trimmed = apiKey.trim();
     const isConfigured = Boolean(trimmed) || Boolean(options?.allowKeylessLocal);
-    try {
-      if (trimmed) {
-        sessionStorage.setItem(`${STORAGE_KEYS.previewKeysPrefix}${providerId}`, trimmed);
-      } else {
-        sessionStorage.removeItem(`${STORAGE_KEYS.previewKeysPrefix}${providerId}`);
-      }
-    } catch {
-      // Ignore storage restrictions
-    }
+    const { hint } = await setPreviewVaultSecret(providerId, trimmed);
 
     const current = await this.loadSettings();
-    const updated: AppSettings = {
+    const updated = sanitizeSettingsForStorage({
       ...current,
       providers: current.providers.map((p) =>
         p.id === providerId
           ? {
               ...p,
-              encryptedApiKey: trimmed ? "dpapi-protected" : null,
               secretStatus: isConfigured ? "configured" : "missing",
+              secretHint: hint,
               secretError: null,
             }
           : p
       ),
-    };
+    });
     safeWriteLocal(STORAGE_KEYS.settings, updated);
+    broadcastPreviewStateChange("settings");
     return updated;
   },
 
@@ -393,11 +485,7 @@ export const runtimeBridge = {
     if (isTauriRuntime()) {
       return tauriInvoke<string | null>("get_provider_decrypted_key", { providerId });
     }
-    try {
-      return sessionStorage.getItem(`${STORAGE_KEYS.previewKeysPrefix}${providerId}`);
-    } catch {
-      return null;
-    }
+    return getPreviewVaultSecret(providerId);
   },
 
   async loadSession(): Promise<SessionState> {
@@ -415,6 +503,90 @@ export const runtimeBridge = {
       return;
     }
     safeWriteLocal(STORAGE_KEYS.session, session);
+  },
+
+  async loadChatSessions(): Promise<ChatSessionsFile> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<ChatSessionsFile>("get_chat_sessions");
+    }
+    const existing = safeReadLocal<ChatSessionsFile | null>(STORAGE_KEYS.chatSessions, null);
+    if (existing && Array.isArray(existing.chats)) {
+      return existing;
+    }
+    // Migrate legacy single-thread session chatMessages if present
+    const legacy = safeReadLocal<Partial<SessionState>>(STORAGE_KEYS.session, {});
+    if (Array.isArray(legacy.chatMessages) && legacy.chatMessages.length > 0) {
+      const firstUser = legacy.chatMessages.find((m) => m.role === "user");
+      const title =
+        (firstUser?.content?.trim().slice(0, 48) || "Previous Conversation");
+      const migrated: ChatSessionsFile = {
+        activeChatId: "chat_migrated_1",
+        chats: [
+          {
+            id: "chat_migrated_1",
+            title,
+            updatedAt: new Date().toISOString(),
+            messages: legacy.chatMessages,
+          },
+        ],
+      };
+      safeWriteLocal(STORAGE_KEYS.chatSessions, migrated);
+      return migrated;
+    }
+    return { activeChatId: null, chats: [] };
+  },
+
+  async upsertChatSession(chat: ChatSession, setActive = true): Promise<ChatSessionsFile> {
+    return chatsWriteLock(async () => {
+      if (isTauriRuntime()) {
+        return tauriInvoke<ChatSessionsFile>("upsert_chat_session", { chat, setActive });
+      }
+      const data = await this.loadChatSessions();
+      const filtered = data.chats.filter((c) => c.id !== chat.id);
+      const chats = [chat, ...filtered]
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, MAX_CHAT_SESSIONS);
+      const next: ChatSessionsFile = {
+        activeChatId: setActive ? chat.id : data.activeChatId,
+        chats,
+      };
+      safeWriteLocal(STORAGE_KEYS.chatSessions, next);
+      broadcastPreviewStateChange("chats");
+      return next;
+    });
+  },
+
+  async deleteChatSession(chatId: string): Promise<ChatSessionsFile> {
+    return chatsWriteLock(async () => {
+      if (isTauriRuntime()) {
+        return tauriInvoke<ChatSessionsFile>("delete_chat_session", { chatId });
+      }
+      const data = await this.loadChatSessions();
+      const chats = data.chats.filter((c) => c.id !== chatId);
+      const next: ChatSessionsFile = {
+        activeChatId: data.activeChatId === chatId ? (chats[0]?.id ?? null) : data.activeChatId,
+        chats,
+      };
+      safeWriteLocal(STORAGE_KEYS.chatSessions, next);
+      broadcastPreviewStateChange("chats");
+      return next;
+    });
+  },
+
+  async setActiveChatSession(activeChatId: string | null): Promise<ChatSessionsFile> {
+    return chatsWriteLock(async () => {
+      if (isTauriRuntime()) {
+        return tauriInvoke<ChatSessionsFile>("set_active_chat_session", { activeChatId });
+      }
+      const data = await this.loadChatSessions();
+      const next: ChatSessionsFile = {
+        ...data,
+        activeChatId,
+      };
+      safeWriteLocal(STORAGE_KEYS.chatSessions, next);
+      broadcastPreviewStateChange("chats");
+      return next;
+    });
   },
 
   async loadExecutions(): Promise<ExecutionRecord[]> {
@@ -485,6 +657,142 @@ export const runtimeBridge = {
     }
   },
 
+  async toggleLauncherWindow(): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke("toggle_launcher_window");
+    }
+  },
+
+  async hideLauncherWindow(): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke("hide_launcher_window");
+    }
+  },
+
+  async setLauncherHeight(height: number): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const clamped = Math.max(160, Math.min(560, Math.round(height)));
+    try {
+      await tauriInvoke("set_launcher_height", { height: clamped });
+    } catch {
+      try {
+        const { getCurrentWindow, LogicalSize } = await import("@tauri-apps/api/window");
+        await getCurrentWindow().setSize(new LogicalSize(680, clamped));
+      } catch {
+        // ignore resize errors
+      }
+    }
+  },
+
+  async openMainStudio(opts?: {
+    chatId?: string | null;
+    executionId?: string | null;
+  }): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke("open_main_studio", {
+        chatId: opts?.chatId ?? null,
+        executionId: opts?.executionId ?? null,
+      });
+      return;
+    }
+    const payload: FocusStudioEvent = {
+      chatId: opts?.chatId ?? null,
+      executionId: opts?.executionId ?? null,
+    };
+    previewFocusStudioListeners.forEach((fn) => fn(payload));
+    try {
+      getPreviewBroadcastChannel()?.postMessage({ type: "focus-studio", payload });
+    } catch {
+      // ignore
+    }
+    // If opened directly via ?window=launcher in browser preview, navigate to main view
+    if (isLauncherWindowContext()) {
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.delete("window");
+      if (opts?.chatId) nextUrl.searchParams.set("chat", opts.chatId);
+      if (opts?.executionId) nextUrl.searchParams.set("exec", opts.executionId);
+      window.location.href = nextUrl.toString();
+    }
+  },
+
+  async consumePendingStudioFocus(): Promise<FocusStudioEvent | null> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<FocusStudioEvent | null>("consume_pending_studio_focus");
+    }
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      const chatId = params.get("chat");
+      const executionId = params.get("exec");
+      if (chatId || executionId) {
+        params.delete("chat");
+        params.delete("exec");
+        const cleanSearch = params.toString();
+        const nextPath = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ""}`;
+        window.history.replaceState({}, "", nextPath);
+        return { chatId, executionId };
+      }
+    }
+    return null;
+  },
+
+  async subscribeStateChanged(onChange: StateChangedListener): Promise<() => void> {
+    if (isTauriRuntime()) {
+      const { listen } = await import("@tauri-apps/api/event");
+      const unlisten = await listen<StateChangedEvent>("omnicommand:state-changed", (e) =>
+        onChange(e.payload)
+      );
+      return () => unlisten();
+    }
+
+    previewStateChangedListeners.add(onChange);
+    const channel = getPreviewBroadcastChannel();
+    const onMessage = (e: MessageEvent) => {
+      if (e.data?.type === "state-changed" && e.data.payload) {
+        onChange(e.data.payload as StateChangedEvent);
+      }
+    };
+    const onStorage = () => onChange({ scope: "all" });
+    channel?.addEventListener("message", onMessage);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      previewStateChangedListeners.delete(onChange);
+      channel?.removeEventListener("message", onMessage);
+      window.removeEventListener("storage", onStorage);
+    };
+  },
+
+  async subscribeFocusStudio(onFocus: FocusStudioListener): Promise<() => void> {
+    if (isTauriRuntime()) {
+      const { listen } = await import("@tauri-apps/api/event");
+      const unlisten = await listen<FocusStudioEvent>("omnicommand:focus-studio", (e) =>
+        onFocus(e.payload)
+      );
+      return () => unlisten();
+    }
+
+    previewFocusStudioListeners.add(onFocus);
+    const channel = getPreviewBroadcastChannel();
+    const onMessage = (e: MessageEvent) => {
+      if (e.data?.type === "focus-studio" && e.data.payload) {
+        onFocus(e.data.payload as FocusStudioEvent);
+      }
+    };
+    channel?.addEventListener("message", onMessage);
+    return () => {
+      previewFocusStudioListeners.delete(onFocus);
+      channel?.removeEventListener("message", onMessage);
+    };
+  },
+
+  async subscribeLauncherShown(onShown: () => void): Promise<() => void> {
+    if (isTauriRuntime()) {
+      const { listen } = await import("@tauri-apps/api/event");
+      const unlisten = await listen("omnicommand:launcher-shown", () => onShown());
+      return () => unlisten();
+    }
+    return () => {};
+  },
+
   async inspectWorkspaceFiles(params: {
     basePath: string;
     manifestFile?: string;
@@ -506,7 +814,7 @@ export const runtimeBridge = {
       }
       if (isBlockedSecretFilename(requested)) {
         throw new Error(
-          `Access denied: "${requested}" is blocked by secret-file guardrails (.env*, *.pem, *.key, id_rsa, credentials*, settings.json).`
+          `Access denied: "${requested}" is blocked by secret-file guardrails (.env*, *.pem, *.key, id_rsa, credentials*, settings.json, secrets.vault.json).`
         );
       }
       if (!isAllowedManifestFilename(requested)) {
@@ -536,18 +844,24 @@ export const runtimeBridge = {
     defaultPath?: string;
   }): Promise<FolderPickResult> {
     if (isTauriRuntime()) {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const selected = await open({
-        directory: true,
-        multiple: false,
-        title: options?.title ?? "Select Folder",
-        ...(options?.defaultPath ? { defaultPath: options.defaultPath } : {}),
-      });
-      if (typeof selected !== "string" || !selected.trim()) {
-        return { path: null, cancelled: true };
+      // Pause launcher blur auto-hide while the native Windows folder picker dialog is open
+      await tauriInvoke("set_picking_folder", { picking: true }).catch(() => {});
+      try {
+        const { open } = await import("@tauri-apps/plugin-dialog");
+        const selected = await open({
+          directory: true,
+          multiple: false,
+          title: options?.title ?? "Select Folder",
+          ...(options?.defaultPath ? { defaultPath: options.defaultPath } : {}),
+        });
+        if (typeof selected !== "string" || !selected.trim()) {
+          return { path: null, cancelled: true };
+        }
+        const check = await this.validatePath(selected, false);
+        return { path: check.canonicalPath ?? selected };
+      } finally {
+        await tauriInvoke("set_picking_folder", { picking: false }).catch(() => {});
       }
-      const check = await this.validatePath(selected, false);
-      return { path: check.canonicalPath ?? selected };
     }
 
     // Browser preview: use File System Access API when supported & permitted
@@ -559,7 +873,6 @@ export const runtimeBridge = {
           return { path: null, cancelled: true };
         }
 
-        // Preserve existing drive/parent prefix if user already typed a base path
         let basePrefix = "C:\\Users\\Dev";
         const current = options?.defaultPath?.trim();
         if (current && /^[a-zA-Z]:[\\/]/.test(current)) {
@@ -628,6 +941,7 @@ export const runtimeBridge = {
     projectId: string | null;
     triggeredBy: "user" | "ai";
     timeoutSec: number;
+    launchMode?: LaunchMode;
   }): Promise<ExecutionRecord> {
     const guardrail = await this.checkGuardrails(params.commandText);
     if (guardrail.blocked) {
@@ -639,6 +953,12 @@ export const runtimeBridge = {
       throw new Error(pathCheck.blockedReason ?? "Invalid execution basePath.");
     }
 
+    const { mode: effectiveLaunchMode } = resolveEffectiveLaunchMode(
+      params.commandText,
+      params.launchMode,
+      params.launchMode === "captured"
+    );
+
     if (isTauriRuntime()) {
       return tauriInvoke<ExecutionRecord>("run_command", {
         engine: params.engine,
@@ -647,11 +967,13 @@ export const runtimeBridge = {
         commandId: params.commandId,
         projectId: params.projectId,
         triggeredBy: params.triggeredBy,
+        launchMode: effectiveLaunchMode,
       });
     }
 
     return runPreviewSandboxCommand({
       ...params,
+      launchMode: effectiveLaunchMode,
       basePath: pathCheck.canonicalPath ?? params.basePath,
     });
   },
@@ -725,8 +1047,8 @@ function finalizePreviewExecution(
 }
 
 /**
- * Interactive browser preview multi-engine runner with ~40ms batched ANSI
- * streaming, stdin echo, Kill Process Tree support, and realistic exit codes.
+ * Interactive browser preview multi-engine runner with detached GUI launch
+ * simulation, ~40ms batched ANSI streaming, stdin echo, and Kill Process Tree.
  */
 function runPreviewSandboxCommand(params: {
   engine: EngineType;
@@ -736,9 +1058,42 @@ function runPreviewSandboxCommand(params: {
   projectId: string | null;
   triggeredBy: "user" | "ai";
   timeoutSec: number;
+  launchMode: LaunchMode;
 }): ExecutionRecord {
   const id = `exec_${crypto.randomUUID().slice(0, 10)}`;
   const startedAt = new Date().toISOString();
+
+  if (params.launchMode === "detached") {
+    const fakePid = Math.floor(12000 + Math.random() * 48000);
+    const launchMsg = `Launched detached process (PID ${fakePid}) in ${params.basePath} [DETACHED_PROCESS | Stdio::null]`;
+    const record: ExecutionRecord = {
+      id,
+      commandId: params.commandId,
+      projectId: params.projectId,
+      engine: params.engine,
+      commandText: params.commandText,
+      basePath: params.basePath,
+      launchMode: "detached",
+      status: "completed",
+      exitCode: 0,
+      durationMs: 42,
+      triggeredBy: params.triggeredBy,
+      logFilePath: `%LocalAppData%\\OmniCommand\\logs\\${id}.log`,
+      startedAt,
+    };
+
+    const existing = safeReadLocal<ExecutionRecord[]>(STORAGE_KEYS.executions, []);
+    safeWriteLocal(STORAGE_KEYS.executions, [record, ...existing].slice(0, 500));
+
+    window.setTimeout(() => {
+      const now = new Date().toISOString();
+      emitPreviewBatch(id, [{ stream: "system", text: `\x1b[32m✓\x1b[0m ${launchMsg}`, timestamp: now }]);
+      finalizePreviewExecution(record, "completed", 0, 42, [launchMsg]);
+    }, 20);
+
+    return record;
+  }
+
   const record: ExecutionRecord = {
     id,
     commandId: params.commandId,
@@ -746,6 +1101,7 @@ function runPreviewSandboxCommand(params: {
     engine: params.engine,
     commandText: params.commandText,
     basePath: params.basePath,
+    launchMode: "captured",
     status: "running",
     exitCode: null,
     durationMs: 0,
@@ -774,7 +1130,6 @@ function runPreviewSandboxCommand(params: {
   };
   previewRunningJobs.set(id, job);
 
-  // Batch frames at ~40ms cadence matching the Rust IPC batching behavior
   let delay = 40;
   for (const batch of plan.batches) {
     const t = window.setTimeout(() => {
@@ -804,7 +1159,6 @@ function runPreviewSandboxCommand(params: {
   }, delay + 30);
   job.timers.push(finishTimer);
 
-  // Enforce configured command timeout
   const timeoutTimer = window.setTimeout(() => {
     if (!previewRunningJobs.has(id)) return;
     void runtimeBridge.stopExecution(id);
@@ -827,7 +1181,6 @@ function buildPreviewExecutionPlan(
   const cmd = rawCmd.trim();
   const lower = cmd.toLowerCase();
 
-  // Streaming stress test command to demonstrate 40ms batching + virtualized console
   if (lower.includes("--stress") || lower.startsWith("seq ") || lower.includes("range(500")) {
     const batches: PreviewBatch[] = [];
     for (let b = 0; b < 25; b++) {
@@ -848,19 +1201,19 @@ function buildPreviewExecutionPlan(
     return { batches, exitCode: 0 };
   }
 
-  // Long-running watch/ping command so user can test Kill Process Tree & stdin
   if (
     lower.startsWith("ping ") ||
     lower.includes("--watch") ||
     lower.includes("sleep") ||
-    lower.includes("start-sleep")
+    lower.includes("start-sleep") ||
+    lower.includes("dev")
   ) {
     const batches: PreviewBatch[] = [
       {
         delayAfterMs: 650,
         lines: [
           { stream: "system", text: `\x1b[90m[${engine}] cwd: ${basePath} (CREATE_NO_WINDOW, UTF-8)\x1b[0m` },
-          { stream: "stdout", text: `Process running — use "Kill Process Tree" or send stdin below...` },
+          { stream: "stdout", text: `Process running — open another tab to run parallel commands, or click Kill Process Tree...` },
         ],
       },
     ];
@@ -878,7 +1231,6 @@ function buildPreviewExecutionPlan(
     return { batches, exitCode: 0 };
   }
 
-  // Realistic failure cases for immediate "Explain Error" testing
   if (
     lower.includes("fail") ||
     lower.includes("error") ||
@@ -953,9 +1305,9 @@ function buildPreviewExecutionPlan(
             delayAfterMs: 70,
             lines: [
               { stream: "system", text: `\x1b[90m[git] cwd: ${basePath}\x1b[0m` },
-              { stream: "stdout", text: `\x1b[33m9f4a21c\x1b[0m feat: wire Job Object process-tree cleanup` },
-              { stream: "stdout", text: `\x1b[33m4c1d88a\x1b[0m perf: batch stdout IPC every 40ms` },
-              { stream: "stdout", text: `\x1b[33m1b9e02f\x1b[0m chore: initialize OmniCommand Tauri v2 workspace` },
+              { stream: "stdout", text: `\x1b[33m9f4a21c\x1b[0m feat: add detached launches & multi-terminal tabs` },
+              { stream: "stdout", text: `\x1b[33m4c1d88a\x1b[0m security: isolate secrets.vault.json with DPAPI v2 entropy` },
+              { stream: "stdout", text: `\x1b[33m1b9e02f\x1b[0m feat: standalone Quick Launcher with inline AI assistant` },
             ],
           },
         ],
@@ -988,10 +1340,10 @@ function buildPreviewExecutionPlan(
           lines: [
             { stream: "system", text: `\x1b[90m[${engine}] Directory: ${basePath}\x1b[0m` },
             { stream: "stdout", text: `\x1b[34mMode                 LastWriteTime         Length Name\x1b[0m` },
-            { stream: "stdout", text: `d-----        2026-11-25   07:10                src` },
-            { stream: "stdout", text: `d-----        2026-11-25   07:10                src-tauri` },
-            { stream: "stdout", text: `-a----        2026-11-25   07:14           1420 package.json` },
-            { stream: "stdout", text: `-a----        2026-11-25   07:15           4096 README.md` },
+            { stream: "stdout", text: `d-----        2026-12-07   11:10                src` },
+            { stream: "stdout", text: `d-----        2026-12-07   11:10                src-tauri` },
+            { stream: "stdout", text: `-a----        2026-12-07   11:14           1420 package.json` },
+            { stream: "stdout", text: `-a----        2026-12-07   11:15           4096 README.md` },
           ],
         },
       ],
@@ -1055,10 +1407,11 @@ function isBlockedSecretFilename(name: string): boolean {
     lower.startsWith(".env") ||
     lower.endsWith(".pem") ||
     lower.endsWith(".key") ||
-    lower === "id_rsa" ||
-    lower === "id_ed25519" ||
+    lower.startsWith("id_rsa") ||
+    lower.startsWith("id_ed25519") ||
     lower.startsWith("credentials") ||
-    lower === "settings.json"
+    lower === "settings.json" ||
+    lower === "secrets.vault.json"
   );
 }
 
@@ -1066,10 +1419,6 @@ function isAllowedManifestFilename(name: string): boolean {
   return ALLOWED_MANIFEST_SET.has(name.trim().toLowerCase());
 }
 
-/**
- * Browser preview stack-manifest simulator inferred from project name, path, and engine.
- * In the native Windows Tauri app, `inspect_workspace_files` reads real local files via Rust.
- */
 function simulatePreviewWorkspaceInspection(params: {
   basePath: string;
   manifestFile?: string;

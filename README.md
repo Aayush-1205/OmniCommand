@@ -47,18 +47,16 @@ npm run tauri:build:portable
 
 ### Cloud Build & GitHub Releases (No Local Rust Needed)
 
-The workflow in `.github/workflows/release-windows.yml` builds the Windows NSIS `.exe` installer, `.msi` installer, and standalone portable `OmniCommand_0.1.0_x64-portable.exe` on GitHub's `windows-latest` runner and publishes them to **GitHub Releases**:
+The workflow in `.github/workflows/release-windows.yml` runs **automatically on every push to `main`** (and `v*` tags), compiling the Windows NSIS `.exe` installer, `.msi` installer, and standalone portable `OmniCommand_0.1.0_x64-portable.exe` on GitHub's `windows-latest` runner and publishing/updating the matching GitHub Release:
 
 1. **Enable Release Permissions (one-time)**: On GitHub go to **Settings → Actions → General → Workflow permissions**, select **Read and write permissions**, and save.
-2. **Trigger `v0.1.0` Release**:
-   - **Via Git tag**:
-     ```bash
-     git add .
-     git commit -m "chore: release OmniCommand v0.1.0"
-     git tag v0.1.0
-     git push origin main --tags
-     ```
-   - **Or manually in GitHub UI**: Open **Actions → Build & Release Windows App → Run workflow** (defaults to `v0.1.0` from `package.json`).
+2. **Push to `main`**:
+   ```bash
+   git add .
+   git commit -m "feat: update OmniCommand"
+   git push origin main
+   ```
+   GitHub Actions automatically builds and updates Release `v0.1.0` (matching `package.json`). To publish a new version later, bump `"version"` in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json` and push to `main`.
 3. **Install on Windows**: Download `OmniCommand_0.1.0_x64-setup.exe` from **Releases**, or run:
    ```bash
    npm run install:latest-exe

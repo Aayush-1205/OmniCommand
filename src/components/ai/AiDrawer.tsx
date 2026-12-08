@@ -1292,11 +1292,27 @@ function detectActiveMention(text: string, caretPos: number): ActiveMentionQuery
   };
 }
 
-export function AiDrawer() {
-  const aiDrawerOpen = useOmniStore((s) => s.aiDrawerOpen);
+export function formatRelativeChatTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+}
+
+export function AiConversationBody({
+  compact = false,
+  onOpenSettings,
+}: {
+  compact?: boolean;
+  onOpenSettings?: () => void;
+}) {
   const settings = useOmniStore((s) => s.settings);
-  const projects = useOmniStore((s) => s.projects);
-  const commands = useOmniStore((s) => s.commands);
   const chatMessages = useOmniStore((s) => s.chatMessages);
   const pendingApprovals = useOmniStore((s) => s.pendingApprovals);
   const pendingOptionPrompt = useOmniStore((s) => s.pendingOptionPrompt);
@@ -1306,23 +1322,11 @@ export function AiDrawer() {
   const aiLiveOptionCards = useOmniStore((s) => s.aiLiveOptionCards);
   const aiLiveSuggestions = useOmniStore((s) => s.aiLiveSuggestions);
   const aiLiveExportedTemplates = useOmniStore((s) => s.aiLiveExportedTemplates);
-
-  const setAiDrawerOpen = useOmniStore((s) => s.setAiDrawerOpen);
-  const setAgentPermissionMode = useOmniStore((s) => s.setAgentPermissionMode);
-  const setActiveProviderId = useOmniStore((s) => s.setActiveProviderId);
   const sendChatMessage = useOmniStore((s) => s.sendChatMessage);
-  const stopAgentTurn = useOmniStore((s) => s.stopAgentTurn);
-  const clearChatHistory = useOmniStore((s) => s.clearChatHistory);
   const setSettingsOpen = useOmniStore((s) => s.setSettingsOpen);
   const openProviderSetupModal = useOmniStore((s) => s.openProviderSetupModal);
 
-  const [draft, setDraft] = useState("");
-  const [attachedMentions, setAttachedMentions] = useState<ChatMentionItem[]>([]);
-  const [mentionTrigger, setMentionTrigger] = useState<ActiveMentionQuery | null>(null);
-  const [mentionIndex, setMentionIndex] = useState(0);
-
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -1340,10 +1344,210 @@ export function AiDrawer() {
     aiStreamingText,
   ]);
 
-  // Build live-filtered @ mention candidates grouped into Projects and Commands
+  const activeProvider =
+    settings.providers.find((p) => p.id === settings.activeProviderId) ??
+    settings.providers[0];
+  const isActiveConfigured = activeProvider?.secretStatus === "configured";
+
+  return (
+    <>
+      {activeProvider?.secretStatus === "decrypt_failed" && (
+        <div className="mx-3.5 mt-2.5 p-2.5 rounded-md border border-[#DC2626]/35 bg-[#DC2626]/10 text-[11.5px] text-[#DC2626] dark:text-red-300 flex items-start gap-2 shrink-0">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div>Key needs re-entry on this machine.</div>
+            <button
+              type="button"
+              onClick={() => (onOpenSettings ? onOpenSettings() : setSettingsOpen(true))}
+              className="underline font-medium cursor-pointer"
+            >
+              Update in Settings
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div
+        ref={scrollRef}
+        className={`flex-1 min-h-0 overflow-y-auto ${compact ? "px-3.5 py-3" : "px-4 py-4"}`}
+      >
+        {chatMessages.length === 0 &&
+        pendingApprovals.length === 0 &&
+        !pendingOptionPrompt &&
+        !aiBusy ? (
+          <div className="h-full flex flex-col items-center justify-center text-center px-3 py-4">
+            <div className={`${compact ? "max-w-[380px] space-y-2.5" : "max-w-[270px] space-y-4"}`}>
+              <p className="text-[12.5px] leading-relaxed text-[#6B7280] dark:text-[#9CA3AF] m-0">
+                Ask to create commands, run tools, or debug errors. Type{" "}
+                <span className="font-mono text-[#111827] dark:text-[#E5E7EB]">@</span> to
+                reference a project or command.
+              </p>
+
+              {!isActiveConfigured && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openProviderSetupModal(activeProvider?.providerType ?? "gemini")
+                    }
+                    className="h-8 px-3.5 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[12px] font-medium transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    Connect an AI Provider
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
+                {STARTER_CHIPS.map((chip) => (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    onClick={() => void sendChatMessage(chip.prompt)}
+                    className="px-2.5 py-1 rounded-md bg-black/[0.04] dark:bg-white/[0.05] hover:bg-black/[0.08] dark:hover:bg-white/[0.09] text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className={`${compact ? "space-y-3" : "space-y-4"} min-w-0`}>
+            {chatMessages.map((msg) =>
+              msg.role === "user" ? (
+                <UserMessageBubble
+                  key={msg.id}
+                  content={msg.content}
+                  mentions={msg.mentions}
+                />
+              ) : (
+                <div key={msg.id} className="px-0.5 space-y-1.5 min-w-0">
+                  {msg.toolTraces && msg.toolTraces.length > 0 && (
+                    <ToolTraceList traces={msg.toolTraces} />
+                  )}
+                  {msg.optionCards && msg.optionCards.length > 0 && (
+                    <ResolvedOptionCardList cards={msg.optionCards} />
+                  )}
+                  <MarkdownMessage content={msg.content} isAnimating={false} />
+                  {msg.exportedTemplates && msg.exportedTemplates.length > 0 && (
+                    <ExportedTemplateCardList templates={msg.exportedTemplates} />
+                  )}
+                  {msg.completionChips && msg.completionChips.length > 0 && (
+                    <CompletionChipList chips={msg.completionChips} />
+                  )}
+                  {msg.suggestions && msg.suggestions.length > 0 && (
+                    <SuggestionCardList suggestions={msg.suggestions} />
+                  )}
+                  {msg.suggestionsLoading && (
+                    <div className="pt-1.5 flex items-center gap-1.5 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+                      <Loader2 className="w-3 h-3 animate-spin text-[#2563EB] shrink-0" />
+                      <span>Generating follow-up suggestions...</span>
+                    </div>
+                  )}
+                </div>
+              )
+            )}
+
+            {aiBusy && (
+              <div className="px-0.5 space-y-2 min-w-0">
+                {aiLiveTraces.length > 0 && <ToolTraceList traces={aiLiveTraces} />}
+                {aiLiveOptionCards.length > 0 && (
+                  <ResolvedOptionCardList cards={aiLiveOptionCards} />
+                )}
+                {aiStreamingText.trim().length > 0 && (
+                  <MarkdownMessage content={aiStreamingText} isAnimating={true} />
+                )}
+                {aiLiveExportedTemplates.length > 0 && (
+                  <ExportedTemplateCardList templates={aiLiveExportedTemplates} />
+                )}
+                {aiLiveSuggestions.length > 0 && (
+                  <SuggestionCardList suggestions={aiLiveSuggestions} />
+                )}
+              </div>
+            )}
+
+            {pendingApprovals.length === 1 &&
+              (pendingApprovals[0].scaffoldProject &&
+              pendingApprovals[0].batchCommands &&
+              pendingApprovals[0].batchCommands.length > 0 ? (
+                <ScaffoldApprovalCard
+                  key={pendingApprovals[0].id}
+                  item={pendingApprovals[0]}
+                />
+              ) : pendingApprovals[0].sequenceSteps &&
+                pendingApprovals[0].sequenceSteps.length > 0 ? (
+                <SequenceApprovalCard
+                  key={pendingApprovals[0].id}
+                  item={pendingApprovals[0]}
+                />
+              ) : pendingApprovals[0].batchCommands &&
+                pendingApprovals[0].batchCommands.length > 0 ? (
+                <BatchCommandsApprovalCard
+                  key={pendingApprovals[0].id}
+                  item={pendingApprovals[0]}
+                />
+              ) : (
+                <SingleApprovalCard item={pendingApprovals[0]} />
+              ))}
+            {pendingApprovals.length > 1 && (
+              <BatchApprovalCard items={pendingApprovals} />
+            )}
+
+            {pendingOptionPrompt && (
+              <OptionPromptCard key={pendingOptionPrompt.id} prompt={pendingOptionPrompt} />
+            )}
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+export function AiMentionComposer({
+  compact = false,
+  autoFocus = false,
+  onEscape,
+  onTabSwitch,
+}: {
+  compact?: boolean;
+  autoFocus?: boolean;
+  onEscape?: () => void;
+  onTabSwitch?: () => void;
+}) {
+  const settings = useOmniStore((s) => s.settings);
+  const projects = useOmniStore((s) => s.projects);
+  const commands = useOmniStore((s) => s.commands);
+  const pendingApprovals = useOmniStore((s) => s.pendingApprovals);
+  const pendingOptionPrompt = useOmniStore((s) => s.pendingOptionPrompt);
+  const aiBusy = useOmniStore((s) => s.aiBusy);
+  const aiLiveTraces = useOmniStore((s) => s.aiLiveTraces);
+
+  const setAgentPermissionMode = useOmniStore((s) => s.setAgentPermissionMode);
+  const setActiveProviderId = useOmniStore((s) => s.setActiveProviderId);
+  const sendChatMessage = useOmniStore((s) => s.sendChatMessage);
+  const stopAgentTurn = useOmniStore((s) => s.stopAgentTurn);
+  const openProviderSetupModal = useOmniStore((s) => s.openProviderSetupModal);
+
+  const [draft, setDraft] = useState("");
+  const [attachedMentions, setAttachedMentions] = useState<ChatMentionItem[]>([]);
+  const [mentionTrigger, setMentionTrigger] = useState<ActiveMentionQuery | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (autoFocus) {
+      window.setTimeout(() => textareaRef.current?.focus(), 15);
+    }
+  }, [autoFocus]);
+
   const mentionResults = useMemo(() => {
     if (!mentionTrigger) {
-      return { projectItems: [] as ChatMentionItem[], commandItems: [] as ChatMentionItem[], flat: [] as ChatMentionItem[] };
+      return {
+        projectItems: [] as ChatMentionItem[],
+        commandItems: [] as ChatMentionItem[],
+        flat: [] as ChatMentionItem[],
+      };
     }
     const q = mentionTrigger.query.trim().toLowerCase();
     const projectMap = new Map(projects.map((p) => [p.id, p]));
@@ -1393,15 +1597,12 @@ export function AiDrawer() {
           : "Global Root",
       }));
 
-    const flat = [...projectItems, ...commandItems];
-    return { projectItems, commandItems, flat };
+    return { projectItems, commandItems, flat: [...projectItems, ...commandItems] };
   }, [mentionTrigger, projects, commands]);
 
   useEffect(() => {
     setMentionIndex(0);
   }, [mentionTrigger?.query]);
-
-  if (!aiDrawerOpen) return null;
 
   const configuredProviders = settings.providers.filter(
     (p) => p.secretStatus === "configured"
@@ -1416,8 +1617,6 @@ export function AiDrawer() {
     const caret = e.target.selectionStart ?? val.length;
     setDraft(val);
     setMentionTrigger(detectActiveMention(val, caret));
-
-    // Prune attached mentions whose @Label was deleted from the draft
     setAttachedMentions((prev) =>
       prev.filter((m) => val.toLowerCase().includes(`@${m.label.toLowerCase()}`))
     );
@@ -1494,12 +1693,28 @@ export function AiDrawer() {
       }
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         setMentionTrigger(null);
         return;
       }
     } else if (mentionTrigger && e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       setMentionTrigger(null);
+      return;
+    }
+
+    if (e.key === "Tab" && onTabSwitch && !draft.trim()) {
+      e.preventDefault();
+      e.stopPropagation();
+      onTabSwitch();
+      return;
+    }
+
+    if (e.key === "Escape" && onEscape) {
+      e.preventDefault();
+      e.stopPropagation();
+      onEscape();
       return;
     }
 
@@ -1525,189 +1740,9 @@ export function AiDrawer() {
   const isWaitingForUser = pendingApprovals.length > 0 || Boolean(pendingOptionPrompt);
 
   return (
-    <aside className="w-[360px] shrink-0 h-full flex flex-col bg-[#F6F7F9] dark:bg-[#181A1E] border-l border-[#E5E7EB] dark:border-[#262930]">
-      {/* Minimal Single-Row Top Header */}
-      <div className="h-14 px-4 border-b border-[#E5E7EB] dark:border-[#262930] flex items-center justify-between gap-2 shrink-0">
-        <span className="text-[13.5px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
-          Assistant
-        </span>
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={clearChatHistory}
-            disabled={chatMessages.length === 0 || aiBusy}
-            title="New Chat"
-            aria-label="New Chat"
-            className="h-7 w-7 rounded-md text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-35 inline-flex items-center justify-center transition-colors cursor-pointer"
-          >
-            <SquarePen className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setAiDrawerOpen(false)}
-            title="Collapse Assistant"
-            aria-label="Collapse Assistant"
-            className="h-7 w-7 rounded-md text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] hover:bg-black/5 dark:hover:bg-white/10 inline-flex items-center justify-center transition-colors cursor-pointer"
-          >
-            <PanelRightClose className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
-
-      {/* Silent-unless-error DPAPI re-entry notice */}
-      {activeProvider?.secretStatus === "decrypt_failed" && (
-        <div className="mx-3.5 mt-3 p-2.5 rounded-md border border-[#DC2626]/35 bg-[#DC2626]/10 text-[11.5px] text-[#DC2626] dark:text-red-300 flex items-start gap-2">
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-          <div className="space-y-1">
-            <div>Key needs re-entry on this machine.</div>
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              className="underline font-medium cursor-pointer"
-            >
-              Update in Settings
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Conversation Area / Calm Centered Empty State */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4">
-        {chatMessages.length === 0 &&
-        pendingApprovals.length === 0 &&
-        !pendingOptionPrompt &&
-        !aiBusy ? (
-          <div className="h-full flex flex-col items-center justify-center text-center px-3">
-            <div className="max-w-[270px] space-y-4">
-              <p className="text-[13px] leading-relaxed text-[#6B7280] dark:text-[#9CA3AF] m-0">
-                Ask to create commands, run tools, or debug errors. Type{" "}
-                <span className="font-mono text-[#111827] dark:text-[#E5E7EB]">@</span> to
-                reference a project or command.
-              </p>
-
-              {!isActiveConfigured && (
-                <div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      openProviderSetupModal(activeProvider?.providerType ?? "gemini")
-                    }
-                    className="h-8 px-3.5 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[12px] font-medium transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    Connect an AI Provider
-                  </button>
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
-                {STARTER_CHIPS.map((chip) => (
-                  <button
-                    key={chip.label}
-                    type="button"
-                    onClick={() => void sendChatMessage(chip.prompt)}
-                    className="px-2.5 py-1 rounded-md bg-black/[0.04] dark:bg-white/[0.05] hover:bg-black/[0.08] dark:hover:bg-white/[0.09] text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    {chip.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-4 min-w-0">
-            {chatMessages.map((msg) =>
-              msg.role === "user" ? (
-                <UserMessageBubble
-                  key={msg.id}
-                  content={msg.content}
-                  mentions={msg.mentions}
-                />
-              ) : (
-                <div key={msg.id} className="px-0.5 space-y-1.5 min-w-0">
-                  {msg.toolTraces && msg.toolTraces.length > 0 && (
-                    <ToolTraceList traces={msg.toolTraces} />
-                  )}
-                  {msg.optionCards && msg.optionCards.length > 0 && (
-                    <ResolvedOptionCardList cards={msg.optionCards} />
-                  )}
-                  <MarkdownMessage content={msg.content} isAnimating={false} />
-                  {msg.exportedTemplates && msg.exportedTemplates.length > 0 && (
-                    <ExportedTemplateCardList templates={msg.exportedTemplates} />
-                  )}
-                  {msg.completionChips && msg.completionChips.length > 0 && (
-                    <CompletionChipList chips={msg.completionChips} />
-                  )}
-                  {msg.suggestions && msg.suggestions.length > 0 && (
-                    <SuggestionCardList suggestions={msg.suggestions} />
-                  )}
-                  {msg.suggestionsLoading && (
-                    <div className="pt-1.5 flex items-center gap-1.5 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-                      <Loader2 className="w-3 h-3 animate-spin text-[#2563EB] shrink-0" />
-                      <span>Generating follow-up suggestions...</span>
-                    </div>
-                  )}
-                </div>
-              )
-            )}
-
-            {/* Live in-flight tool traces, resolved option cards, streaming markdown, and live templates */}
-            {aiBusy && (
-              <div className="px-0.5 space-y-2 min-w-0">
-                {aiLiveTraces.length > 0 && <ToolTraceList traces={aiLiveTraces} />}
-                {aiLiveOptionCards.length > 0 && (
-                  <ResolvedOptionCardList cards={aiLiveOptionCards} />
-                )}
-                {aiStreamingText.trim().length > 0 && (
-                  <MarkdownMessage content={aiStreamingText} isAnimating={true} />
-                )}
-                {aiLiveExportedTemplates.length > 0 && (
-                  <ExportedTemplateCardList templates={aiLiveExportedTemplates} />
-                )}
-                {aiLiveSuggestions.length > 0 && (
-                  <SuggestionCardList suggestions={aiLiveSuggestions} />
-                )}
-              </div>
-            )}
-
-            {/* Real Interactive Approval Cards (Scaffold, Sequence, Batch Commands, Single Action, or Multi-Tool Batch) */}
-            {pendingApprovals.length === 1 &&
-              (pendingApprovals[0].scaffoldProject &&
-              pendingApprovals[0].batchCommands &&
-              pendingApprovals[0].batchCommands.length > 0 ? (
-                <ScaffoldApprovalCard
-                  key={pendingApprovals[0].id}
-                  item={pendingApprovals[0]}
-                />
-              ) : pendingApprovals[0].sequenceSteps &&
-                pendingApprovals[0].sequenceSteps.length > 0 ? (
-                <SequenceApprovalCard
-                  key={pendingApprovals[0].id}
-                  item={pendingApprovals[0]}
-                />
-              ) : pendingApprovals[0].batchCommands &&
-                pendingApprovals[0].batchCommands.length > 0 ? (
-                <BatchCommandsApprovalCard
-                  key={pendingApprovals[0].id}
-                  item={pendingApprovals[0]}
-                />
-              ) : (
-                <SingleApprovalCard item={pendingApprovals[0]} />
-              ))}
-            {pendingApprovals.length > 1 && (
-              <BatchApprovalCard items={pendingApprovals} />
-            )}
-
-            {/* Interactive Agent Options Card (ask_user_options) */}
-            {pendingOptionPrompt && (
-              <OptionPromptCard key={pendingOptionPrompt.id} prompt={pendingOptionPrompt} />
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Live Multi-Step Progress Strip above Composer */}
+    <>
       {aiBusy && (
-        <div className="px-3.5 py-2 border-t border-[#E5E7EB] dark:border-[#262930] bg-[#FFFFFF] dark:bg-[#14161A] flex items-center gap-2 text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF] shrink-0">
+        <div className="px-3.5 py-1.5 border-t border-[#E5E7EB] dark:border-[#262930] bg-[#FFFFFF] dark:bg-[#14161A] flex items-center gap-2 text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF] shrink-0">
           {isWaitingForUser ? (
             <span className="w-2 h-2 rounded-full bg-[#D97706] shrink-0" />
           ) : (
@@ -1719,12 +1754,10 @@ export function AiDrawer() {
         </div>
       )}
 
-      {/* Unified Bottom Composer with @ Mention Autocomplete */}
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="relative p-3 border-t border-[#E5E7EB] dark:border-[#262930] shrink-0"
+        className={`relative ${compact ? "p-2.5" : "p-3"} border-t border-[#E5E7EB] dark:border-[#262930] shrink-0`}
       >
-        {/* Floating @ Mention Popover directly above input */}
         {mentionTrigger && (
           <div className="absolute left-3 right-3 bottom-full mb-1.5 z-30 rounded-lg border border-[#E5E7EB] dark:border-[#262930] bg-[#FFFFFF] dark:bg-[#14161A] shadow-lg overflow-hidden">
             {mentionResults.flat.length === 0 ? (
@@ -1732,7 +1765,7 @@ export function AiDrawer() {
                 No matching projects or commands
               </div>
             ) : (
-              <div className="max-h-[240px] overflow-y-auto py-1">
+              <div className="max-h-[210px] overflow-y-auto py-1">
                 {mentionResults.projectItems.length > 0 && (
                   <div>
                     <div className="px-2.5 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#6B7280] dark:text-[#9CA3AF]">
@@ -1833,7 +1866,6 @@ export function AiDrawer() {
         )}
 
         <div className="rounded-lg bg-[#FFFFFF] dark:bg-[#111214] border border-[#E5E7EB] dark:border-[#262930] focus-within:border-[#2563EB] transition-colors">
-          {/* Attached @ Mention Context Chips */}
           {attachedMentions.length > 0 && (
             <div className="px-2.5 pt-2 flex flex-wrap items-center gap-1">
               {attachedMentions.map((m) => (
@@ -1862,7 +1894,7 @@ export function AiDrawer() {
 
           <textarea
             ref={textareaRef}
-            rows={2}
+            rows={compact ? 1 : 2}
             value={draft}
             onChange={handleDraftChange}
             onClick={(e) => {
@@ -1875,11 +1907,10 @@ export function AiDrawer() {
                 ? "Ask anything... (@ to mention project or command)"
                 : "Connect an AI provider to start..."
             }
-            className="w-full resize-none bg-transparent px-3 pt-2.5 pb-1.5 text-[13px] text-[#111827] dark:text-[#F3F4F6] placeholder:text-[#6B7280] dark:placeholder:text-[#9CA3AF] focus:outline-none"
+            className="w-full resize-none bg-transparent px-3 pt-2 pb-1.5 text-[13px] text-[#111827] dark:text-[#F3F4F6] placeholder:text-[#6B7280] dark:placeholder:text-[#9CA3AF] focus:outline-none"
           />
 
-          {/* Unified Composer Footer: Provider/Model + Permission Mode + Send */}
-          <div className="px-2 pb-2 pt-1 flex items-center justify-between gap-1.5">
+          <div className="px-2 pb-1.5 pt-0.5 flex items-center justify-between gap-1.5">
             <div className="flex items-center gap-1 min-w-0">
               <CustomSelect
                 ariaLabel="Active AI model"
@@ -1951,11 +1982,90 @@ export function AiDrawer() {
           </div>
         </div>
 
-        <div className="mt-1.5 px-1 flex items-center justify-between text-[10.5px] text-[#6B7280] dark:text-[#9CA3AF]">
-          <span>Guardrails active</span>
-          <span>@ mention · Enter to send</span>
-        </div>
+        {!compact && (
+          <div className="mt-1.5 px-1 flex items-center justify-between text-[10.5px] text-[#6B7280] dark:text-[#9CA3AF]">
+            <span>Guardrails active</span>
+            <span>@ mention · Enter to send</span>
+          </div>
+        )}
       </form>
+    </>
+  );
+}
+
+export function AiDrawer() {
+  const aiDrawerOpen = useOmniStore((s) => s.aiDrawerOpen);
+  const chatMessages = useOmniStore((s) => s.chatMessages);
+  const chatSessions = useOmniStore((s) => s.chatSessions);
+  const activeChatId = useOmniStore((s) => s.activeChatId);
+  const aiBusy = useOmniStore((s) => s.aiBusy);
+  const setAiDrawerOpen = useOmniStore((s) => s.setAiDrawerOpen);
+  const selectChatSession = useOmniStore((s) => s.selectChatSession);
+  const clearChatHistory = useOmniStore((s) => s.clearChatHistory);
+
+  const chatSelectOptions = useMemo<CustomSelectOption<string>[]>(
+    () => [
+      {
+        value: "__new__",
+        label: "+ New Chat",
+        subtitle: "Start a fresh conversation",
+      },
+      ...chatSessions.slice(0, 15).map((s, idx) => ({
+        value: s.id,
+        label: s.title,
+        subtitle: `${s.messages.length} msgs · ${formatRelativeChatTime(s.updatedAt)}`,
+        dividerBefore: idx === 0,
+      })),
+    ],
+    [chatSessions]
+  );
+
+  if (!aiDrawerOpen) return null;
+
+  return (
+    <aside className="w-[360px] shrink-0 h-full flex flex-col bg-[#F6F7F9] dark:bg-[#181A1E] border-l border-[#E5E7EB] dark:border-[#262930]">
+      {/* Minimal Single-Row Top Header with Multi-Chat Session Switcher */}
+      <div className="h-14 px-3.5 border-b border-[#E5E7EB] dark:border-[#262930] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <span className="text-[13.5px] font-semibold text-[#111827] dark:text-[#F3F4F6] shrink-0">
+            Assistant
+          </span>
+          {chatSessions.length > 0 && (
+            <CustomSelect
+              ariaLabel="Chat session"
+              size="ghost"
+              value={activeChatId ?? "__new__"}
+              onChange={(val) => void selectChatSession(val === "__new__" ? null : val)}
+              options={chatSelectOptions}
+              className="max-w-[165px] min-w-0"
+            />
+          )}
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={clearChatHistory}
+            disabled={chatMessages.length === 0 || aiBusy}
+            title="New Chat"
+            aria-label="New Chat"
+            className="h-7 w-7 rounded-md text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-35 inline-flex items-center justify-center transition-colors cursor-pointer"
+          >
+            <SquarePen className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setAiDrawerOpen(false)}
+            title="Collapse Assistant"
+            aria-label="Collapse Assistant"
+            className="h-7 w-7 rounded-md text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] hover:bg-black/5 dark:hover:bg-white/10 inline-flex items-center justify-center transition-colors cursor-pointer"
+          >
+            <PanelRightClose className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <AiConversationBody />
+      <AiMentionComposer />
     </aside>
   );
 }

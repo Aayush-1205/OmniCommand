@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Cpu,
+  Download,
+  ExternalLink,
   Eye,
   EyeOff,
   HardDrive,
@@ -9,14 +11,16 @@ import {
   Keyboard,
   Loader2,
   Plus,
+  RefreshCw,
   RotateCcw,
   Sliders,
   Trash2,
   X,
 } from "lucide-react";
 import { useOmniStore } from "../../store/useOmniStore";
+import { useUpdaterStore } from "../../store/useUpdaterStore";
 import { runtimeBridge } from "../../lib/bridge";
-import { APP_DISPLAY_VERSION } from "../../lib/version";
+import { GITHUB_RELEASES_URL } from "../../lib/updater";
 import { validateProviderBaseUrl } from "../../lib/guardrails";
 import {
   isLocalLoopbackUrl,
@@ -86,6 +90,26 @@ export function SettingsModal() {
   const deleteCustomProvider = useOmniStore((s) => s.deleteCustomProvider);
   const saveProviderApiKey = useOmniStore((s) => s.saveProviderApiKey);
   const testProviderById = useOmniStore((s) => s.testProviderById);
+  const runningTabCount = useOmniStore(
+    (s) => s.consoleTabs.filter((t) => t.status === "running").length
+  );
+
+  // Updater store state
+  const currentVersion = useUpdaterStore((s) => s.currentVersion);
+  const updateStatus = useUpdaterStore((s) => s.status);
+  const availableVersion = useUpdaterStore((s) => s.availableVersion);
+  const releaseNotes = useUpdaterStore((s) => s.releaseNotes);
+  const downloadPercent = useUpdaterStore((s) => s.downloadPercent);
+  const updateError = useUpdaterStore((s) => s.errorMessage);
+  const showManualDownloadLink = useUpdaterStore((s) => s.showManualDownloadLink);
+  const awaitingRunningGuard = useUpdaterStore((s) => s.awaitingRunningGuard);
+  const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
+  const installAndRestart = useUpdaterStore((s) => s.installAndRestart);
+  const cancelRunningGuard = useUpdaterStore((s) => s.cancelRunningGuard);
+
+  const displayVersion = currentVersion.startsWith("v")
+    ? currentVersion
+    : `v${currentVersion}`;
 
   const [tab, setTab] = useState<SettingsTab>("general");
   const [recordingShortcut, setRecordingShortcut] = useState(false);
@@ -231,8 +255,8 @@ export function SettingsModal() {
       modelId: provModelId.trim(),
       baseUrl: provBaseUrl.trim() || null,
       customHeaders,
-      encryptedApiKey: existing?.encryptedApiKey ?? null,
       secretStatus: existing?.secretStatus ?? "missing",
+      secretHint: existing?.secretHint ?? null,
       secretError: existing?.secretError ?? null,
     };
 
@@ -266,7 +290,7 @@ export function SettingsModal() {
               Settings
             </h2>
             <span className="text-[11px] font-mono text-[#6B7280] dark:text-[#9CA3AF]">
-              {APP_DISPLAY_VERSION}
+              {displayVersion}
             </span>
           </div>
           <button
@@ -314,7 +338,7 @@ export function SettingsModal() {
               })}
             </div>
             <div className="px-2.5 pt-3 border-t border-[#E5E7EB] dark:border-[#262930] text-[11px] font-mono text-[#6B7280] dark:text-[#9CA3AF]">
-              OmniCommand {APP_DISPLAY_VERSION}
+              OmniCommand {displayVersion}
             </div>
           </nav>
 
@@ -403,6 +427,222 @@ export function SettingsModal() {
                     Processes exceeding this limit are terminated with their child process tree (Windows Job Object + taskkill /F /T).
                   </p>
                 </div>
+
+                {/* Application Updates Section */}
+                <div className="space-y-3 pt-3 border-t border-[#E5E7EB] dark:border-[#262930]">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-[12.5px] font-medium text-[#111827] dark:text-[#F3F4F6] flex items-center gap-2">
+                        <span>Updates</span>
+                        <span className="px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.07] font-mono text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+                          {displayVersion}
+                        </span>
+                      </div>
+                      <p className="text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF] mt-0.5">
+                        Signed Windows releases verified via Ed25519 public key. Offline-safe: startup checks fail silently without internet.
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={
+                        updateStatus === "checking" ||
+                        updateStatus === "downloading" ||
+                        updateStatus === "installing"
+                      }
+                      onClick={() => void checkForUpdates({ manual: true })}
+                      className="h-8 px-3 rounded-md border border-[#E5E7EB] dark:border-[#262930] bg-[#F6F7F9] dark:bg-[#111214] hover:border-[#2563EB] disabled:opacity-50 text-[12px] font-medium text-[#111827] dark:text-[#F3F4F6] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                    >
+                      {updateStatus === "checking" ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {updateStatus === "checking" ? "Checking..." : "Check for Updates"}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Ask vs Auto Segmented Toggle */}
+                  <div className="space-y-1.5">
+                    <label className="block text-[12px] font-medium text-[#111827] dark:text-[#F3F4F6]">
+                      Update Behavior
+                    </label>
+                    <div className="inline-flex p-0.5 rounded-md bg-black/[0.05] dark:bg-white/[0.06]">
+                      {(
+                        [
+                          { value: "ask", label: "Ask before updating" },
+                          { value: "auto", label: "Auto-update" },
+                        ] as const
+                      ).map((opt) => {
+                        const active = (settings.updateMode ?? "ask") === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => void updateSettings({ updateMode: opt.value })}
+                            className={`h-7 px-3 rounded text-[12px] font-medium transition-colors cursor-pointer ${
+                              active
+                                ? "bg-[#FFFFFF] dark:bg-[#111214] text-[#111827] dark:text-[#F3F4F6] shadow-xs"
+                                : "text-[#6B7280] dark:text-[#9CA3AF]"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Live Update Status Card */}
+                  {updateStatus !== "idle" && (
+                    <div className="p-3 rounded-lg border border-[#E5E7EB] dark:border-[#262930] bg-[#F6F7F9] dark:bg-[#111214] space-y-2 text-[12px]">
+                      {updateStatus === "checking" && (
+                        <div className="flex items-center gap-2 text-[#6B7280] dark:text-[#9CA3AF]">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB] shrink-0" />
+                          <span>Checking GitHub Releases for newer signed versions...</span>
+                        </div>
+                      )}
+
+                      {updateStatus === "up_to_date" && (
+                        <div className="flex items-center gap-2 text-[#16A34A] dark:text-emerald-400">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A] shrink-0" />
+                          <span>You are up to date ({displayVersion}).</span>
+                        </div>
+                      )}
+
+                      {(updateStatus === "available" || updateStatus === "ready_to_restart") && (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  updateStatus === "ready_to_restart"
+                                    ? "bg-[#16A34A]"
+                                    : "bg-[#2563EB]"
+                                }`}
+                              />
+                              <span className="font-medium text-[#111827] dark:text-[#F3F4F6]">
+                                v{availableVersion}{" "}
+                                {updateStatus === "ready_to_restart"
+                                  ? "ready to install"
+                                  : "available"}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void installAndRestart()}
+                              className="h-7 px-3 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11.5px] font-medium inline-flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>
+                                {updateStatus === "ready_to_restart"
+                                  ? "Install & Restart"
+                                  : "Update & Restart"}
+                              </span>
+                            </button>
+                          </div>
+                          {releaseNotes && (
+                            <p className="text-[11.5px] leading-relaxed text-[#6B7280] dark:text-[#9CA3AF] whitespace-pre-wrap m-0 max-h-24 overflow-y-auto">
+                              {releaseNotes}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {updateStatus === "downloading" && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-[#111827] dark:text-[#F3F4F6]">
+                            <span className="inline-flex items-center gap-2">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
+                              Downloading v{availableVersion}...
+                            </span>
+                            {downloadPercent !== null && (
+                              <span className="font-mono text-[11px] tabular-nums text-[#6B7280] dark:text-[#9CA3AF]">
+                                {downloadPercent}%
+                              </span>
+                            )}
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-[#E5E7EB] dark:bg-[#262930] overflow-hidden">
+                            <div
+                              className="h-full bg-[#2563EB] transition-all duration-150"
+                              style={{ width: `${downloadPercent ?? 18}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {updateStatus === "installing" && (
+                        <div className="flex items-center gap-2 text-[#111827] dark:text-[#F3F4F6]">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB] shrink-0" />
+                          <span>Installing update and restarting OmniCommand...</span>
+                        </div>
+                      )}
+
+                      {(updateStatus === "error" || updateStatus === "preview_unsupported") && (
+                        <div className="space-y-2">
+                          <div className="flex items-start gap-2">
+                            <span
+                              className={`mt-1.5 w-1.5 h-1.5 rounded-full shrink-0 ${
+                                updateStatus === "error" ? "bg-[#DC2626]" : "bg-[#6B7280]"
+                              }`}
+                            />
+                            <span
+                              className={
+                                updateStatus === "error"
+                                  ? "text-[#DC2626] dark:text-red-400"
+                                  : "text-[#6B7280] dark:text-[#9CA3AF]"
+                              }
+                            >
+                              {updateError}
+                            </span>
+                          </div>
+                          {showManualDownloadLink && (
+                            <a
+                              href={GITHUB_RELEASES_URL}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline"
+                            >
+                              <span>Download Latest Release</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                        </div>
+                      )}
+
+                      {awaitingRunningGuard && (
+                        <div className="pt-2 border-t border-[#E5E7EB] dark:border-[#262930] flex items-center justify-between gap-2">
+                          <span className="text-[11.5px] text-[#D97706] dark:text-amber-300 flex items-center gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {runningTabCount === 1
+                                ? "1 command is still running."
+                                : `${runningTabCount} commands are still running.`}
+                            </span>
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={cancelRunningGuard}
+                              className="h-6 px-2.5 rounded border border-[#E5E7EB] dark:border-[#262930] text-[11px] font-medium text-[#111827] dark:text-[#F3F4F6] cursor-pointer"
+                            >
+                              Wait
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void installAndRestart({ forceKillRunning: true })}
+                              className="h-6 px-2.5 rounded bg-[#DC2626] hover:bg-[#B91C1C] text-white text-[11px] font-medium cursor-pointer"
+                            >
+                              Kill &amp; Restart
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
@@ -465,8 +705,8 @@ export function SettingsModal() {
                     </h3>
                     <p className="text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF] mt-0.5">
                       {isTauri
-                        ? "API keys are encrypted at rest via Windows DPAPI (CurrentUser scope) and sent through @tauri-apps/plugin-http."
-                        : "Configure any provider below and run Test Connection to verify credentials and model access."}
+                        ? "API keys are isolated in secrets.vault.json, encrypted via Windows DPAPI v2 with app entropy, and zeroized from memory after use."
+                        : "Browser preview encrypts stored keys using Web Crypto AES-GCM; raw keys are never stored in plaintext."}
                     </p>
                   </div>
                   <button
@@ -662,34 +902,47 @@ export function SettingsModal() {
                                       : "bg-[#9CA3AF]/60"
                                 }`}
                               />
-                              {isConfigured
-                                ? isTauri
-                                  ? "DPAPI ready"
-                                  : "Configured"
-                                : p.secretStatus === "decrypt_failed"
-                                  ? "Key needs re-entry on this machine"
-                                  : "Not configured"}
-                            </span>
+                                {isConfigured
+                                  ? p.secretHint
+                                    ? `Configured · ${p.secretHint}`
+                                    : isTauri
+                                      ? "DPAPI v2 ready"
+                                      : "Configured"
+                                  : p.secretStatus === "decrypt_failed"
+                                    ? "Key needs re-entry on this machine"
+                                    : "Not configured"}
+                              </span>
 
-                            {isConfigured && (
+                              {isConfigured && (
+                                <button
+                                  type="button"
+                                  disabled={isTesting}
+                                  onClick={() => void testProviderById(p.id)}
+                                  className="h-6 px-2 rounded border border-[#E5E7EB] dark:border-[#262930] text-[11px] font-medium text-[#111827] dark:text-[#F3F4F6] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-50 inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                                >
+                                  {isTesting && <Loader2 className="w-3 h-3 animate-spin" />}
+                                  <span>Test</span>
+                                </button>
+                              )}
+
                               <button
                                 type="button"
-                                disabled={isTesting}
-                                onClick={() => void testProviderById(p.id)}
-                                className="h-6 px-2 rounded border border-[#E5E7EB] dark:border-[#262930] text-[11px] font-medium text-[#111827] dark:text-[#F3F4F6] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-50 inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                                onClick={() => startEditProvider(p)}
+                                className="text-[#2563EB] dark:text-[#60A5FA] hover:underline whitespace-nowrap cursor-pointer"
                               >
-                                {isTesting && <Loader2 className="w-3 h-3 animate-spin" />}
-                                <span>Test</span>
+                                {isConfigured ? "Edit" : "Configure"}
                               </button>
-                            )}
 
-                            <button
-                              type="button"
-                              onClick={() => startEditProvider(p)}
-                              className="text-[#2563EB] dark:text-[#60A5FA] hover:underline whitespace-nowrap cursor-pointer"
-                            >
-                              {isConfigured ? "Edit" : "Configure"}
-                            </button>
+                              {isConfigured && (
+                                <button
+                                  type="button"
+                                  onClick={() => void saveProviderApiKey(p.id, "")}
+                                  title="Remove stored API key"
+                                  className="text-[#6B7280] hover:text-[#DC2626] whitespace-nowrap cursor-pointer"
+                                >
+                                  Clear
+                                </button>
+                              )}
 
                             {p.providerType === "custom" && p.id !== "custom-local" && (
                               <button
@@ -782,7 +1035,7 @@ export function SettingsModal() {
                     {storageRoot}
                   </div>
                   <p className="text-[11.5px] leading-relaxed text-[#6B7280] dark:text-[#9CA3AF]">
-                    Files: projects.json, commands.json, settings.json, executions.json (last 500), session.json, logs/&lt;exec_id&gt;.log, and rotating .bak copies under backups/. Every write uses a Rust tokio::sync::Mutex with temp-file fsync and atomic rename.
+                    Files: projects.json, commands.json, settings.json, secrets.vault.json (DPAPI v2 backend-only vault), executions.json (last 500), sessions.json (multi-chat history), logs/&lt;exec_id&gt;.log, and rotating .bak copies under backups/. Every write uses a Rust tokio::sync::Mutex with temp-file fsync and atomic rename.
                   </p>
                 </div>
               </div>

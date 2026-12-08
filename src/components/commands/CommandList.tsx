@@ -1,5 +1,6 @@
-import { Pencil, Play, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import { ExternalLink, Pencil, Play, Plus, ShieldCheck, TerminalSquare, Trash2 } from "lucide-react";
 import { useOmniStore } from "../../store/useOmniStore";
+import { resolveEffectiveLaunchMode } from "../../lib/launchMode";
 import { parseCommandVariables } from "../../lib/variables";
 import { ENGINE_LABELS, type RiskLevel } from "../../types/omnicommand";
 
@@ -90,6 +91,7 @@ export function CommandList() {
           parsedVars.length === 1
             ? parsedVars[0].rawToken
             : `{${parsedVars.length} vars}`;
+        const isDetached = resolveEffectiveLaunchMode(cmd.command, cmd.launchMode).mode === "detached";
 
         return (
           <div
@@ -105,6 +107,15 @@ export function CommandList() {
                 {cmd.alias && (
                   <span className="text-[11.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] shrink-0">
                     :{cmd.alias}
+                  </span>
+                )}
+                {isDetached && (
+                  <span
+                    title="Launches detached independently without blocking Embedded Console"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium text-[#2563EB] dark:text-[#60A5FA] bg-[#2563EB]/10 border border-[#2563EB]/25 shrink-0"
+                  >
+                    <ExternalLink className="w-2.5 h-2.5" />
+                    Detached
                   </span>
                 )}
                 {parsedVars.length > 0 && (
@@ -172,7 +183,7 @@ export function CommandList() {
                 </button>
               </div>
 
-              {/* Tightly Paired Action Group: Run + Hover-revealed Edit & Delete */}
+              {/* Tightly Paired Action Group: Run + Hover-revealed Run in New Terminal, Edit & Delete */}
               <div className="flex items-center gap-1">
                 <button
                   type="button"
@@ -184,6 +195,15 @@ export function CommandList() {
                 </button>
 
                 <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
+                  <button
+                    type="button"
+                    onClick={() => void runStoredCommandInteractive(cmd, { openInNewTab: true })}
+                    title="Run in New Terminal"
+                    aria-label={`Run ${cmd.name} in new terminal`}
+                    className="h-7 w-7 rounded-md text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#2563EB] dark:hover:text-[#60A5FA] hover:bg-black/5 dark:hover:bg-white/10 inline-flex items-center justify-center transition-colors cursor-pointer"
+                  >
+                    <TerminalSquare className="w-3.5 h-3.5" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => openCommandModal(cmd)}

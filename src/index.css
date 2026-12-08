@@ -42,6 +42,12 @@ body,
   letter-spacing: 0.005em;
 }
 
+.launcher-window-transparent,
+.launcher-window-transparent body,
+.launcher-window-transparent #root {
+  background: transparent !important;
+}
+
 code,
 pre,
 .font-mono {

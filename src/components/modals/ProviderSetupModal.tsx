@@ -164,8 +164,8 @@ export function ProviderSetupModal() {
         modelId: modelId.trim(),
         baseUrl: baseUrl.trim() || null,
         customHeaders: validated.headers,
-        encryptedApiKey: existing?.encryptedApiKey ?? null,
         secretStatus: "configured",
+        secretHint: existing?.secretHint ?? null,
         secretError: null,
       };
       await saveAndConnectProvider({

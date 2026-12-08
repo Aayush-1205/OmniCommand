@@ -1,5 +1,5 @@
 use crate::models::{
-    EngineInfo, EngineType, ExecutionFinishedEvent, ExecutionRecord, ExecutionStatus,
+    EngineInfo, EngineType, ExecutionFinishedEvent, ExecutionRecord, ExecutionStatus, LaunchMode,
     OutputBatchEvent, OutputChunkItem,
 };
 use crate::security::{validate_command_guardrails, validate_local_path};
@@ -19,9 +19,15 @@ use uuid::Uuid;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(target_os = "windows")]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+#[cfg(target_os = "windows")]
+const DETACHED_PROCESS: u32 = 0x00000008;
 
 const IPC_BATCH_INTERVAL_MS: u64 = 40;
 const IPC_BATCH_MAX_BYTES: usize = 16 * 1024;
+const PIPE_DRAIN_GRACE_MS: u64 = 250;
+const DETACHED_LAUNCH_CHECK_MS: u64 = 500;
 
 #[cfg(target_os = "windows")]
 struct WindowsJobHandle(windows::Win32::Foundation::HANDLE);
@@ -62,6 +68,7 @@ impl ProcessRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn spawn_command(
         &self,
         app: AppHandle,
@@ -72,6 +79,7 @@ impl ProcessRunner {
         project_id: Option<String>,
         triggered_by: String,
         timeout_sec: u64,
+        launch_mode: LaunchMode,
     ) -> Result<ExecutionRecord, String> {
         let guardrail = validate_command_guardrails(&command_text);
         if guardrail.blocked {
@@ -88,6 +96,20 @@ impl ProcessRunner {
         }
         let canonical_dir = path_check.canonical_path.unwrap_or(base_path);
 
+        if launch_mode == LaunchMode::Detached {
+            return self
+                .spawn_detached(
+                    app,
+                    engine,
+                    command_text,
+                    canonical_dir,
+                    command_id,
+                    project_id,
+                    triggered_by,
+                )
+                .await;
+        }
+
         let exec_id = Uuid::new_v4().to_string();
         let started_at = Utc::now().to_rfc3339();
         let log_path = self.store.log_file_path(&exec_id);
@@ -99,6 +121,7 @@ impl ProcessRunner {
             engine: engine.clone(),
             command_text: command_text.clone(),
             base_path: canonical_dir.clone(),
+            launch_mode: LaunchMode::Captured,
             status: ExecutionStatus::Running,
             exit_code: None,
             duration_ms: 0,
@@ -149,7 +172,7 @@ impl ProcessRunner {
 
         let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<OutputChunkItem>();
 
-        if let Some(out) = stdout {
+        let stdout_task = stdout.map(|out| {
             let tx = chunk_tx.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(out).lines();
@@ -160,10 +183,10 @@ impl ProcessRunner {
                         timestamp: Utc::now().to_rfc3339(),
                     });
                 }
-            });
-        }
+            })
+        });
 
-        if let Some(err) = stderr {
+        let stderr_task = stderr.map(|err| {
             let tx = chunk_tx.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(err).lines();
@@ -174,8 +197,8 @@ impl ProcessRunner {
                         timestamp: Utc::now().to_rfc3339(),
                     });
                 }
-            });
-        }
+            })
+        });
         drop(chunk_tx);
 
         // ~40ms IPC batching + raw UTF-8 disk log writer
@@ -268,7 +291,20 @@ impl ProcessRunner {
                 }
             };
 
-            let _ = batch_task.await;
+            // Give stdout/stderr pipes a 250ms drain grace period after child.wait() finishes
+            // so background children that inherited pipe handles never hang OmniCommand.
+            if tokio::time::timeout(Duration::from_millis(PIPE_DRAIN_GRACE_MS), batch_task)
+                .await
+                .is_err()
+            {
+                if let Some(t) = stdout_task {
+                    t.abort();
+                }
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
+            }
+
             let duration_ms = start.elapsed().as_millis() as u64;
 
             // Dropping RunningProcess also closes its Windows Job Object handle
@@ -288,6 +324,139 @@ impl ProcessRunner {
                 ExecutionFinishedEvent {
                     execution_id: final_record.id,
                     status,
+                    exit_code,
+                    duration_ms,
+                },
+            );
+        });
+
+        Ok(record)
+    }
+
+    /// Spawns a GUI / IDE launcher (e.g. `code .`, `antigravity-ide .`, `explorer .`)
+    /// completely detached from OmniCommand's stdio pipes and Job Object so the opened app
+    /// outlives OmniCommand and never traps the console as "Running".
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_detached(
+        &self,
+        app: AppHandle,
+        engine: EngineType,
+        command_text: String,
+        canonical_dir: String,
+        command_id: Option<String>,
+        project_id: Option<String>,
+        triggered_by: String,
+    ) -> Result<ExecutionRecord, String> {
+        let exec_id = Uuid::new_v4().to_string();
+        let started_at = Utc::now().to_rfc3339();
+        let log_path = self.store.log_file_path(&exec_id);
+        let start = Instant::now();
+
+        let mut cmd = build_engine_command(&engine, &command_text, &canonical_dir);
+        cmd.current_dir(&canonical_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn detached {:?} process: {e}", engine))?;
+
+        let pid = child.id();
+
+        // Poll child.try_wait() up to 500ms solely to catch immediate launch errors
+        // (e.g., command not found or non-zero immediate launcher wrapper exit).
+        let deadline = Instant::now() + Duration::from_millis(DETACHED_LAUNCH_CHECK_MS);
+        let mut immediate_failure: Option<i32> = None;
+
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(exit)) => {
+                    let code = exit.code().unwrap_or(0);
+                    if code != 0 {
+                        immediate_failure = Some(code);
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let (status, exit_code, message) = if let Some(err_code) = immediate_failure {
+            (
+                ExecutionStatus::Failed,
+                Some(err_code),
+                format!(
+                    "Detached launch failed immediately (exit code {err_code}) for \"{command_text}\"."
+                ),
+            )
+        } else {
+            let pid_label = pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "detached".to_string());
+            (
+                ExecutionStatus::Completed,
+                Some(0),
+                format!("Launched detached process (PID {pid_label}) in {canonical_dir}"),
+            )
+        };
+
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(f, "{message}");
+        }
+
+        let record = ExecutionRecord {
+            id: exec_id.clone(),
+            command_id,
+            project_id,
+            engine,
+            command_text,
+            base_path: canonical_dir,
+            launch_mode: LaunchMode::Detached,
+            status: status.clone(),
+            exit_code,
+            duration_ms,
+            triggered_by,
+            log_file_path: log_path.to_string_lossy().to_string(),
+            started_at,
+        };
+        self.store.append_or_update_execution(record.clone()).await?;
+
+        let emit_app = app.clone();
+        let emit_id = exec_id.clone();
+        let emit_status = status.clone();
+        tokio::spawn(async move {
+            // Brief tick so frontend attaches tab state before receiving output/finish events
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = emit_app.emit(
+                "execution:output",
+                OutputBatchEvent {
+                    execution_id: emit_id.clone(),
+                    chunks: vec![OutputChunkItem {
+                        stream: if immediate_failure.is_some() {
+                            "stderr".to_string()
+                        } else {
+                            "system".to_string()
+                        },
+                        text: message,
+                        timestamp: Utc::now().to_rfc3339(),
+                    }],
+                },
+            );
+            let _ = emit_app.emit(
+                "execution:finished",
+                ExecutionFinishedEvent {
+                    execution_id: emit_id,
+                    status: emit_status,
                     exit_code,
                     duration_ms,
                 },
@@ -385,7 +554,9 @@ fn build_engine_command(engine: &EngineType, command_text: &str, base_path: &str
             let mut cmd = Command::new("cmd.exe");
             cmd.env("GIT_TERMINAL_PROMPT", "0");
             let trimmed = command_text.trim();
-            let normalized = if trimmed.to_lowercase().starts_with("git ") || trimmed.eq_ignore_ascii_case("git") {
+            let normalized = if trimmed.to_lowercase().starts_with("git ")
+                || trimmed.eq_ignore_ascii_case("git")
+            {
                 trimmed.to_string()
             } else {
                 format!("git {trimmed}")
@@ -424,11 +595,12 @@ fn attach_to_kill_on_close_job(pid: u32) -> Result<WindowsJobHandle, String> {
             format!("SetInformationJobObject failed: {e}")
         })?;
 
-        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
-            .map_err(|e| {
+        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid).map_err(
+            |e| {
                 let _ = CloseHandle(job);
                 format!("OpenProcess failed: {e}")
-            })?;
+            },
+        )?;
 
         let assigned = AssignProcessToJobObject(job, process);
         let _ = CloseHandle(process);
@@ -501,7 +673,11 @@ pub fn probe_available_engines() -> Vec<EngineInfo> {
                 engine,
                 label: label.to_string(),
                 available,
-                binary_path: if available { Some(bin.to_string()) } else { None },
+                binary_path: if available {
+                    Some(bin.to_string())
+                } else {
+                    None
+                },
                 version: None,
             }
         })

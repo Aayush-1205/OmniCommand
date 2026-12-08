@@ -22,6 +22,20 @@
         "decorations": true,
         "center": true,
         "visible": false
+      },
+      {
+        "label": "launcher",
+        "title": "OmniCommand Launcher",
+        "url": "index.html?window=launcher",
+        "width": 680,
+        "height": 200,
+        "decorations": false,
+        "transparent": true,
+        "shadow": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "visible": false
       }
     ],
     "security": {
@@ -30,6 +44,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["nsis", "msi"],
     "icon": [
       "icons/32x32.png",
@@ -43,6 +58,17 @@
       },
       "nsis": {
         "installMode": "currentUser"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDRBNDdEMTk2NDMxNjBFN0IKUldSN0RoWkRsdEZIU3RRb1NkUXB4U0VKaVc2bzBKRzBibXFTRXQzZ2ptcm9TZXYyNE5wdi9wdW0K",
+      "endpoints": [
+        "https://github.com/aayush-1205/omnicommand/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "quiet"
       }
     }
   }

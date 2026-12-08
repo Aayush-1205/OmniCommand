@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Least-privilege capabilities for OmniCommand main window. Allows HTTPS and local loopback inference endpoints while explicitly blocking link-local metadata addresses (169.254.169.254).",
-  "windows": ["main"],
+  "description": "Least-privilege capabilities for OmniCommand main and standalone launcher windows. Allows HTTPS and local loopback inference endpoints while explicitly blocking link-local metadata addresses (169.254.169.254).",
+  "windows": ["main", "launcher"],
   "permissions": [
     "core:default",
     "core:window:allow-show",
@@ -11,10 +11,16 @@
     "core:window:allow-set-focus",
     "core:window:allow-is-focused",
     "core:window:allow-close",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:window:allow-cursor-position",
+    "core:window:allow-available-monitors",
     "dialog:allow-open",
     "global-shortcut:allow-register",
     "global-shortcut:allow-unregister",
     "global-shortcut:allow-is-registered",
+    "updater:default",
+    "process:allow-restart",
     {
       "identifier": "http:default",
       "allow": [

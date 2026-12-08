@@ -27,11 +27,27 @@ pub enum RunPolicy {
     Ask,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LaunchMode {
+    #[default]
+    Captured,
+    Detached,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentPermissionMode {
     Ask,
     Selected,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    #[default]
+    Ask,
     Auto,
 }
 
@@ -65,16 +81,52 @@ pub struct ProviderConfig {
     pub model_id: String,
     pub base_url: Option<String>,
     pub custom_headers: Option<HashMap<String, String>>,
-    /// Base64-encoded Windows DPAPI ciphertext (CurrentUser scope). Never plaintext.
+    /// Legacy field kept ONLY for silent one-way migration from old `settings.json` into `secrets.vault.json`.
+    /// Never serialized to `settings.json` or returned to the frontend.
+    #[serde(default, skip_serializing)]
     pub encrypted_api_key: Option<String>,
-    /// Derived at runtime during DPAPI validation; never stored as plaintext key.
+    /// Derived at runtime during vault DPAPI validation; never contains plaintext key.
     #[serde(default = "default_secret_status")]
     pub secret_status: SecretStatus,
+    /// Masked hint (e.g. `••••a1b2`) returned to UI instead of encrypted blobs or raw keys.
+    #[serde(default)]
+    pub secret_hint: Option<String>,
     pub secret_error: Option<String>,
 }
 
 fn default_secret_status() -> SecretStatus {
     SecretStatus::Missing
+}
+
+/// Backend-only encrypted secret entry persisted exclusively in `%LocalAppData%\OmniCommand\secrets.vault.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretVaultEntry {
+    pub ciphertext: String,
+    pub hint: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretVaultFile {
+    #[serde(default = "default_vault_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub entries: HashMap<String, SecretVaultEntry>,
+}
+
+fn default_vault_version() -> u32 {
+    2
+}
+
+impl Default for SecretVaultFile {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            entries: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +152,8 @@ pub struct CommandItem {
     pub engine: EngineType,
     pub risk_level: RiskLevel,
     pub run_policy: RunPolicy,
+    #[serde(default)]
+    pub launch_mode: LaunchMode,
     pub ai_allowed: bool,
     pub description: String,
     pub created_at: String,
@@ -125,6 +179,8 @@ pub struct ExecutionRecord {
     pub engine: EngineType,
     pub command_text: String,
     pub base_path: String,
+    #[serde(default)]
+    pub launch_mode: LaunchMode,
     pub status: ExecutionStatus,
     pub exit_code: Option<i32>,
     pub duration_ms: u64,
@@ -140,6 +196,8 @@ pub struct AppSettings {
     pub launcher_shortcut: String,
     pub close_to_tray: bool,
     pub unload_webview_on_close: bool,
+    #[serde(default)]
+    pub update_mode: UpdateMode,
     pub agent_permission_mode: AgentPermissionMode,
     pub active_provider_id: String,
     pub providers: Vec<ProviderConfig>,
@@ -153,6 +211,7 @@ impl Default for AppSettings {
             launcher_shortcut: "Shift+Space".to_string(),
             close_to_tray: true,
             unload_webview_on_close: false,
+            update_mode: UpdateMode::Ask,
             agent_permission_mode: AgentPermissionMode::Ask,
             active_provider_id: "gemini-default".to_string(),
             providers: vec![
@@ -165,6 +224,7 @@ impl Default for AppSettings {
                     custom_headers: None,
                     encrypted_api_key: None,
                     secret_status: SecretStatus::Missing,
+                    secret_hint: None,
                     secret_error: None,
                 },
                 ProviderConfig {
@@ -176,6 +236,7 @@ impl Default for AppSettings {
                     custom_headers: None,
                     encrypted_api_key: None,
                     secret_status: SecretStatus::Missing,
+                    secret_hint: None,
                     secret_error: None,
                 },
                 ProviderConfig {
@@ -187,6 +248,7 @@ impl Default for AppSettings {
                     custom_headers: None,
                     encrypted_api_key: None,
                     secret_status: SecretStatus::Missing,
+                    secret_hint: None,
                     secret_error: None,
                 },
                 ProviderConfig {
@@ -198,6 +260,55 @@ impl Default for AppSettings {
                     custom_headers: None,
                     encrypted_api_key: None,
                     secret_status: SecretStatus::Missing,
+                    secret_hint: None,
+                    secret_error: None,
+                },
+                ProviderConfig {
+                    id: "openrouter-default".to_string(),
+                    name: "OpenRouter".to_string(),
+                    provider_type: ProviderType::Openrouter,
+                    model_id: "anthropic/claude-3.7-sonnet".to_string(),
+                    base_url: Some("https://openrouter.ai/api/v1".to_string()),
+                    custom_headers: None,
+                    encrypted_api_key: None,
+                    secret_status: SecretStatus::Missing,
+                    secret_hint: None,
+                    secret_error: None,
+                },
+                ProviderConfig {
+                    id: "perplexity-default".to_string(),
+                    name: "Perplexity".to_string(),
+                    provider_type: ProviderType::Perplexity,
+                    model_id: "sonar-pro".to_string(),
+                    base_url: Some("https://api.perplexity.ai".to_string()),
+                    custom_headers: None,
+                    encrypted_api_key: None,
+                    secret_status: SecretStatus::Missing,
+                    secret_hint: None,
+                    secret_error: None,
+                },
+                ProviderConfig {
+                    id: "zai-default".to_string(),
+                    name: "Z.ai".to_string(),
+                    provider_type: ProviderType::Zai,
+                    model_id: "glm-4.5".to_string(),
+                    base_url: Some("https://api.z.ai/api/paas/v4".to_string()),
+                    custom_headers: None,
+                    encrypted_api_key: None,
+                    secret_status: SecretStatus::Missing,
+                    secret_hint: None,
+                    secret_error: None,
+                },
+                ProviderConfig {
+                    id: "custom-local".to_string(),
+                    name: "Direct / Custom API".to_string(),
+                    provider_type: ProviderType::Custom,
+                    model_id: "qwen2.5-coder:14b".to_string(),
+                    base_url: Some("http://127.0.0.1:11434/v1".to_string()),
+                    custom_headers: None,
+                    encrypted_api_key: None,
+                    secret_status: SecretStatus::Missing,
+                    secret_hint: None,
                     secret_error: None,
                 },
             ],
@@ -206,8 +317,7 @@ impl Default for AppSettings {
     }
 }
 
-/// Persisted right before `unloadWebviewOnClose` destroys WebView2 so chat and
-/// project context survive tray residency without losing user state.
+/// Persisted UI workspace session state.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionState {
@@ -215,7 +325,43 @@ pub struct SessionState {
     pub ai_drawer_open: bool,
     pub console_height: u32,
     pub last_used_global_base_path: Option<String>,
+    #[serde(default)]
+    pub active_chat_id: Option<String>,
+    /// Legacy single-thread chat history retained for automatic migration into `sessions.json`.
+    #[serde(default)]
     pub chat_messages: Vec<serde_json::Value>,
+}
+
+/// Persistent named AI chat thread stored in `sessions.json` and merged by `id` inside Rust's write Mutex.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSession {
+    pub id: String,
+    pub title: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub messages: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSessionsFile {
+    pub active_chat_id: Option<String>,
+    #[serde(default)]
+    pub chats: Vec<ChatSession>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateChangedEvent {
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusStudioEvent {
+    pub chat_id: Option<String>,
+    pub execution_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

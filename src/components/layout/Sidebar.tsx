@@ -11,6 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useOmniStore } from "../../store/useOmniStore";
+import { runtimeBridge } from "../../lib/bridge";
 
 export function Sidebar() {
   const projects = useOmniStore((s) => s.projects);
@@ -66,7 +67,13 @@ export function Sidebar() {
         </div>
         <button
           type="button"
-          onClick={() => setLauncherOpen(true)}
+          onClick={() => {
+            if (runtimeBridge.isTauri()) {
+              void runtimeBridge.toggleLauncherWindow();
+            } else {
+              setLauncherOpen(true);
+            }
+          }}
           title={`Quick Launcher (${settings.launcherShortcut})`}
           className="h-6 px-1.5 rounded text-[10.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] hover:bg-black/5 dark:hover:bg-white/5 border border-[#E5E7EB] dark:border-[#262930] inline-flex items-center transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >

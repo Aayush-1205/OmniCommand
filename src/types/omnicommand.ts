@@ -4,7 +4,11 @@ export type RiskLevel = "low" | "medium" | "high";
 
 export type RunPolicy = "inherit" | "auto" | "ask";
 
+export type LaunchMode = "captured" | "detached";
+
 export type AgentPermissionMode = "ask" | "selected" | "auto";
+
+export type UpdateMode = "ask" | "auto";
 
 export type ProviderType =
   | "gemini"
@@ -25,9 +29,9 @@ export interface ProviderConfig {
   modelId: string;
   baseUrl?: string | null;
   customHeaders?: Record<string, string> | null;
-  /** Ciphertext stored in Rust via DPAPI (never plaintext). */
-  encryptedApiKey?: string | null;
   secretStatus: SecretStatus;
+  /** Masked suffix hint (e.g. `••••a1b2`) returned by the backend vault; never plaintext or ciphertext. */
+  secretHint?: string | null;
   secretError?: string | null;
 }
 
@@ -50,6 +54,7 @@ export interface CommandItem {
   engine: EngineType;
   riskLevel: RiskLevel;
   runPolicy: RunPolicy;
+  launchMode?: LaunchMode;
   aiAllowed: boolean;
   description: string;
   createdAt: string;
@@ -70,6 +75,7 @@ export interface ExecutionRecord {
   engine: EngineType;
   commandText: string;
   basePath: string;
+  launchMode?: LaunchMode;
   status: ExecutionStatus;
   exitCode: number | null;
   durationMs: number;
@@ -86,6 +92,36 @@ export interface ConsoleLine {
   timestamp: string;
 }
 
+export interface ConsoleTranscriptRun {
+  executionId: string;
+  commandText: string;
+  basePath: string;
+  engine: EngineType;
+  isDetached: boolean;
+  status: ExecutionStatus;
+  startedAt: string;
+  exitCode: number | null;
+  durationMs: number;
+  lines: ConsoleLine[];
+}
+
+export interface ConsoleTab {
+  tabId: string;
+  title: string;
+  projectId: string | null;
+  basePath: string | null;
+  engine: EngineType;
+  executionId: string | null;
+  status: "idle" | ExecutionStatus;
+  startedAt: string | null;
+  finishedAt: string | null;
+  durationMs: number;
+  exitCode: number | null;
+  outputLines: ConsoleLine[];
+  runs: ConsoleTranscriptRun[];
+  isDetached: boolean;
+}
+
 export interface OutputBatchEvent {
   executionId: string;
   chunks: Array<{
@@ -100,6 +136,15 @@ export interface ExecutionFinishedEvent {
   status: ExecutionStatus;
   exitCode: number | null;
   durationMs: number;
+}
+
+export interface StateChangedEvent {
+  scope: string;
+}
+
+export interface FocusStudioEvent {
+  chatId?: string | null;
+  executionId?: string | null;
 }
 
 export interface EngineInfo {
@@ -130,6 +175,7 @@ export interface AppSettings {
   launcherShortcut: string;
   closeToTray: boolean;
   unloadWebviewOnClose: boolean;
+  updateMode: UpdateMode;
   agentPermissionMode: AgentPermissionMode;
   activeProviderId: string;
   providers: ProviderConfig[];
@@ -225,6 +271,7 @@ export interface ExportedProjectTemplateCommand {
   engine: EngineType;
   riskLevel: RiskLevel;
   runPolicy: RunPolicy;
+  launchMode?: LaunchMode;
   aiAllowed: boolean;
   description: string;
 }
@@ -272,11 +319,24 @@ export interface ChatMessage {
   mentions?: ChatMentionItem[];
 }
 
+export interface ChatSession {
+  id: string;
+  title: string;
+  updatedAt: string;
+  messages: ChatMessage[];
+}
+
+export interface ChatSessionsFile {
+  activeChatId: string | null;
+  chats: ChatSession[];
+}
+
 export interface SessionState {
   selectedProjectId: string | null;
   aiDrawerOpen: boolean;
   consoleHeight: number;
   lastUsedGlobalBasePath: string | null;
+  activeChatId?: string | null;
   chatMessages: ChatMessage[];
 }
 

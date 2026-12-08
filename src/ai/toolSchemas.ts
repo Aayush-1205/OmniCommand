@@ -3,6 +3,7 @@ import { z } from "zod";
 export const EngineSchema = z.enum(["cmd", "powershell", "python", "linux", "git"]);
 export const RiskSchema = z.enum(["low", "medium", "high"]);
 export const RunPolicySchema = z.enum(["inherit", "auto", "ask"]);
+export const LaunchModeSchema = z.enum(["captured", "detached"]);
 
 const CommandInputItemSchema = z.object({
   name: z.string().min(1).describe("Short display name for the command"),
@@ -12,6 +13,9 @@ const CommandInputItemSchema = z.object({
     .min(1)
     .describe("Shell command string (supports {var} or {{var:default}} placeholders)"),
   engine: EngineSchema.default("powershell"),
+  launchMode: LaunchModeSchema.optional().describe(
+    "Use 'detached' for GUI/IDE launchers (e.g. code ., cursor ., explorer) or 'captured' for standard CLI output"
+  ),
   riskLevel: RiskSchema.default("low"),
   runPolicy: RunPolicySchema.default("inherit"),
   aiAllowed: z.boolean().default(false),
@@ -85,6 +89,9 @@ export const TOOL_SCHEMAS = {
       .min(1)
       .describe("Shell command string (supports {var} or {{var:default}} runtime placeholders)"),
     engine: EngineSchema.default("powershell"),
+    launchMode: LaunchModeSchema.optional().describe(
+      "Use 'detached' for GUI/IDE launchers (code ., antigravity-ide ., etc.) or 'captured' for CLI output"
+    ),
     projectId: z
       .string()
       .nullable()
@@ -112,6 +119,7 @@ export const TOOL_SCHEMAS = {
     alias: z.string().optional(),
     command: z.string().optional(),
     engine: EngineSchema.optional(),
+    launchMode: LaunchModeSchema.optional(),
     riskLevel: RiskSchema.optional(),
     runPolicy: RunPolicySchema.optional(),
     aiAllowed: z.boolean().optional(),
@@ -131,6 +139,7 @@ export const TOOL_SCHEMAS = {
   run_adhoc_command: z.object({
     command: z.string().min(1),
     engine: EngineSchema.default("powershell"),
+    launchMode: LaunchModeSchema.optional(),
     basePath: z.string().optional(),
     riskLevel: RiskSchema.default("low"),
   }),

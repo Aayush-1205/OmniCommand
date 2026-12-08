@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import { X } from "lucide-react";
+import { ExternalLink, X } from "lucide-react";
 import { useOmniStore } from "../../store/useOmniStore";
 import { checkCommandGuardrails } from "../../lib/guardrails";
+import { isKnownDetachedLauncher, resolveEffectiveLaunchMode } from "../../lib/launchMode";
 import { parseCommandVariables } from "../../lib/variables";
 import { CustomSelect, type CustomSelectOption } from "../ui/CustomSelect";
 import {
   ENGINE_LABELS,
   ENGINE_ORDER,
   type EngineType,
+  type LaunchMode,
   type RiskLevel,
   type RunPolicy,
 } from "../../types/omnicommand";
@@ -56,6 +58,19 @@ const RUN_POLICY_OPTIONS: CustomSelectOption<RunPolicy>[] = [
   },
 ];
 
+const LAUNCH_MODE_OPTIONS: CustomSelectOption<LaunchMode>[] = [
+  {
+    value: "captured",
+    label: "Captured",
+    subtitle: "Stream stdout/stderr inside Embedded Console",
+  },
+  {
+    value: "detached",
+    label: "Detached",
+    subtitle: "Launch GUI / IDE independently without blocking",
+  },
+];
+
 export function CommandModal() {
   const { open, editing } = useOmniStore((s) => s.commandModalState);
   const projects = useOmniStore((s) => s.projects);
@@ -69,6 +84,8 @@ export function CommandModal() {
   const [alias, setAlias] = useState("");
   const [command, setCommand] = useState("");
   const [engine, setEngine] = useState<EngineType>("powershell");
+  const [launchMode, setLaunchMode] = useState<LaunchMode>("captured");
+  const [launchModeTouched, setLaunchModeTouched] = useState(false);
   const [placement, setPlacement] = useState<string>("__global__");
   const [riskLevel, setRiskLevel] = useState<RiskLevel>("low");
   const [runPolicy, setRunPolicy] = useState<RunPolicy>("inherit");
@@ -82,6 +99,12 @@ export function CommandModal() {
       setAlias(editing?.alias ?? "");
       setCommand(editing?.command ?? "");
       setEngine(editing?.engine ?? activeEngineOverride);
+      setLaunchMode(
+        editing
+          ? editing.launchMode ?? resolveEffectiveLaunchMode(editing.command, editing.launchMode).mode
+          : "captured"
+      );
+      setLaunchModeTouched(Boolean(editing));
       setPlacement(editing ? editing.projectId ?? "__global__" : selectedProjectId ?? "__global__");
       setRiskLevel(editing?.riskLevel ?? "low");
       setRunPolicy(editing?.runPolicy ?? "inherit");
@@ -90,6 +113,8 @@ export function CommandModal() {
       setError(null);
     }
   }, [open, editing, selectedProjectId, activeEngineOverride]);
+
+  const autoDetectedDetached = useMemo(() => isKnownDetachedLauncher(command), [command]);
 
   const detectedVariables = useMemo(() => parseCommandVariables(command), [command]);
 
@@ -126,6 +151,7 @@ export function CommandModal() {
         alias,
         command,
         engine,
+        launchMode,
         riskLevel,
         runPolicy,
         aiAllowed,
@@ -206,12 +232,22 @@ export function CommandModal() {
               rows={2}
               value={command}
               onChange={(e) => {
-                setCommand(e.target.value);
+                const next = e.target.value;
+                setCommand(next);
+                if (!launchModeTouched) {
+                  setLaunchMode(isKnownDetachedLauncher(next) ? "detached" : "captured");
+                }
                 setError(null);
               }}
-              placeholder='e.g. New-Item -Path {base_path}\{file_name:notes}.txt'
+              placeholder='e.g. code . or New-Item -Path {base_path}\{file_name:notes}.txt'
               className="w-full px-3 py-2 rounded-md font-mono text-[12.5px] bg-[#F6F7F9] dark:bg-[#111214] border border-[#E5E7EB] dark:border-[#262930] text-[#111827] dark:text-[#F3F4F6] focus:outline-none focus:border-[#2563EB] resize-none"
             />
+            {autoDetectedDetached && (
+              <div className="flex items-center gap-1.5 text-[11px] text-[#2563EB] dark:text-[#60A5FA]">
+                <ExternalLink className="w-3 h-3 shrink-0" />
+                <span>GUI / IDE launcher detected — defaults to Detached mode.</span>
+              </div>
+            )}
             {detectedVariables.length > 0 && (
               <div className="flex items-center flex-wrap gap-1.5 text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF]">
                 <span>Variables:</span>
@@ -275,7 +311,23 @@ export function CommandModal() {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-3 gap-3">
+            <div className="space-y-1.5">
+              <label className="block text-[12px] font-medium text-[#111827] dark:text-[#F3F4F6]">
+                Launch Mode
+              </label>
+              <CustomSelect
+                ariaLabel="Launch Mode"
+                value={launchMode}
+                onChange={(val) => {
+                  setLaunchMode(val);
+                  setLaunchModeTouched(true);
+                }}
+                options={LAUNCH_MODE_OPTIONS}
+                className="w-full"
+              />
+            </div>
+
             <div className="space-y-1.5">
               <label className="block text-[12px] font-medium text-[#111827] dark:text-[#F3F4F6]">
                 Risk Level

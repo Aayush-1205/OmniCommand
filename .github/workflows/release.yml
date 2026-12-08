@@ -1,0 +1,151 @@
+name: Release OmniCommand (Windows)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+concurrency:
+  group: omnicommand-release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build, Sign & Publish Windows Release
+    runs-on: windows-latest
+    if: "github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip ci]')"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cache npm dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/npm-cache
+          key: npm-win-${{ hashFiles('package.json', 'package-lock.json') }}
+          restore-keys: |
+            npm-win-
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Guard duplicate release version & sync manifests
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $pkg = Get-Content -Raw -Path package.json | ConvertFrom-Json
+          $currentVersion = $pkg.version
+          $tag = "v$currentVersion"
+          $bumped = $false
+
+          $maxAttempts = 20
+          $attempt = 0
+          while ($attempt -lt $maxAttempts) {
+            Write-Host "Checking whether GitHub Release or git tag $tag already exists..."
+            gh release view $tag *> $null
+            $releaseExists = ($LASTEXITCODE -eq 0)
+            git rev-parse -q --verify "refs/tags/$tag" *> $null
+            $tagExists = ($LASTEXITCODE -eq 0)
+
+            if (-not $releaseExists -and -not $tagExists) {
+              break
+            }
+
+            Write-Host "Version $tag already exists. Bumping patch version automatically..."
+            npm version patch --no-git-tag-version
+            $pkg = Get-Content -Raw -Path package.json | ConvertFrom-Json
+            $currentVersion = $pkg.version
+            $tag = "v$currentVersion"
+            $bumped = $true
+            $attempt++
+          }
+
+          # Keep src-tauri/tauri.conf.json in sync with package.json (replace first match only via instance overload)
+          $tauriConfPath = "src-tauri/tauri.conf.json"
+          $tauriConfRaw = Get-Content -Raw -Path $tauriConfPath
+          $tauriVersionRegex = [regex]'("version"\s*:\s*")[^"]+(")'
+          $tauriConfUpdated = $tauriVersionRegex.Replace($tauriConfRaw, "`${1}$currentVersion`${2}", 1)
+          if ($tauriConfUpdated -ne $tauriConfRaw) {
+            [System.IO.File]::WriteAllText((Resolve-Path $tauriConfPath), $tauriConfUpdated)
+            $bumped = $true
+          }
+
+          # Keep [package] version in src-tauri/Cargo.toml in sync with package.json (replace first match only via instance overload)
+          $cargoTomlPath = "src-tauri/Cargo.toml"
+          $cargoTomlRaw = Get-Content -Raw -Path $cargoTomlPath
+          $cargoVersionRegex = [regex]'(?m)^(\s*version\s*=\s*")[^"]+(")'
+          $cargoTomlUpdated = $cargoVersionRegex.Replace($cargoTomlRaw, "`${1}$currentVersion`${2}", 1)
+          if ($cargoTomlUpdated -ne $cargoTomlRaw) {
+            [System.IO.File]::WriteAllText((Resolve-Path $cargoTomlPath), $cargoTomlUpdated)
+            $bumped = $true
+          }
+
+          if ($bumped) {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml
+            if (Test-Path package-lock.json) {
+              git add package-lock.json
+            }
+            git diff --cached --quiet
+            if ($LASTEXITCODE -ne 0) {
+              git commit -m "chore(release): bump version to $tag [skip ci]"
+              git push origin HEAD:main
+            }
+          }
+
+          "version=$currentVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Proceeding with signed build for OmniCommand $tag"
+
+      - name: Install Node dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path package-lock.json) {
+            npm ci
+          } else {
+            npm install --no-audit --no-fund
+          }
+
+      - name: Verify TypeScript
+        run: npx tsc --noEmit
+
+      - name: Verify Rust crate
+        run: cargo check --manifest-path src-tauri/Cargo.toml
+
+      - name: Build, Sign & Publish GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: OmniCommand v__VERSION__
+          releaseBody: "Signed Windows release of OmniCommand v__VERSION__. Existing installations update automatically via the built-in Ed25519-verified updater."
+          releaseDraft: false
+          prerelease: false

@@ -5,14 +5,19 @@ import type {
   BasePathPickerRequest,
   ChatMentionItem,
   ChatMessage,
+  ChatSession,
   CommandItem,
   ConfirmRunRequest,
   ConsoleLine,
+  ConsoleTab,
+  ConsoleTranscriptRun,
   EngineInfo,
   EngineType,
   ExecutionFinishedEvent,
   ExecutionRecord,
   ExportedProjectTemplate,
+  FocusStudioEvent,
+  LaunchMode,
   OptionPromptResponse,
   OutputBatchEvent,
   PendingApproval,
@@ -32,6 +37,7 @@ import {
   createDefaultSettings,
   runtimeBridge,
 } from "../lib/bridge";
+import { resolveEffectiveLaunchMode } from "../lib/launchMode";
 import {
   interpolateCommandVariables,
   parseCommandVariables,
@@ -44,6 +50,72 @@ import {
   type ConnectionTestResult,
 } from "../ai/connectionTester";
 import type { ToolExecutionContext } from "../ai/tools";
+
+const MAX_TAB_OUTPUT_LINES = 5000;
+
+function trimRunsToMaxLines(
+  runs: ConsoleTranscriptRun[],
+  maxLines: number
+): ConsoleTranscriptRun[] {
+  let total = 0;
+  for (const run of runs) {
+    total += run.lines.length;
+  }
+  if (total <= maxLines) return runs;
+
+  let excess = total - maxLines;
+  const trimmed: ConsoleTranscriptRun[] = [];
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    if (excess <= 0) {
+      trimmed.push(run);
+      continue;
+    }
+    if (run.lines.length <= excess && i < runs.length - 1) {
+      excess -= run.lines.length;
+      // Drop oldest completely trimmed runs only if newer runs exist
+      continue;
+    }
+    const nextLines = run.lines.slice(excess);
+    excess = 0;
+    trimmed.push({ ...run, lines: nextLines });
+  }
+  return trimmed;
+}
+
+function createIdleConsoleTab(index: number, engine: EngineType = "powershell"): ConsoleTab {
+  return {
+    tabId: `tab_${crypto.randomUUID().slice(0, 8)}`,
+    title: `Terminal ${index}`,
+    projectId: null,
+    basePath: null,
+    engine,
+    executionId: null,
+    status: "idle",
+    outputLines: [],
+    runs: [],
+    isDetached: false,
+    startedAt: null,
+    finishedAt: null,
+    exitCode: null,
+    durationMs: 0,
+  };
+}
+
+function formatTabTitle(raw: string): string {
+  const cleaned = raw.trim().replace(/\s+/g, " ");
+  if (!cleaned) return "Terminal";
+  return cleaned.length > 28 ? `${cleaned.slice(0, 27)}…` : cleaned;
+}
+
+function deriveChatTitle(messages: ChatMessage[]): string {
+  const firstUser = messages.find((m) => m.role === "user");
+  if (!firstUser) return "New Chat";
+  const cleaned = firstUser.content.trim().replace(/\s+/g, " ");
+  return cleaned.length > 44 ? `${cleaned.slice(0, 43)}…` : cleaned || "New Chat";
+}
+
+const INITIAL_TAB = createIdleConsoleTab(1, "powershell");
 
 interface ToastNotice {
   id: string;
@@ -67,8 +139,12 @@ interface OmniStore {
   consoleHeight: number;
   lastUsedGlobalBasePath: string | null;
   chatMessages: ChatMessage[];
+  chatSessions: ChatSession[];
+  activeChatId: string | null;
 
-  // Console state
+  // Multi-terminal console state
+  consoleTabs: ConsoleTab[];
+  activeConsoleTabId: string;
   activeExecutionId: string | null;
   consoleTab: "console" | "history";
   consoleLinesByExec: Record<string, ConsoleLine[]>;
@@ -109,6 +185,8 @@ interface OmniStore {
   // Actions
   initialize: () => Promise<() => void>;
   refreshWorkspace: () => Promise<void>;
+  syncFromBackend: (scope?: string) => Promise<void>;
+  focusStudioTarget: (evt: FocusStudioEvent) => Promise<void>;
   flushSession: () => Promise<void>;
   pushToast: (tone: ToastNotice["tone"], message: string) => void;
   dismissToast: (id: string) => void;
@@ -148,6 +226,7 @@ interface OmniStore {
     alias: string;
     command: string;
     engine: EngineType;
+    launchMode?: LaunchMode;
     riskLevel: RiskLevel;
     runPolicy: RunPolicy;
     aiAllowed: boolean;
@@ -160,6 +239,7 @@ interface OmniStore {
       alias: string;
       command: string;
       engine: EngineType;
+      launchMode?: LaunchMode;
       riskLevel: RiskLevel;
       runPolicy: RunPolicy;
       aiAllowed: boolean;
@@ -173,13 +253,29 @@ interface OmniStore {
   deleteCommand: (commandId: string) => Promise<void>;
   toggleCommandAiAllowed: (commandId: string) => Promise<void>;
 
-  // Execution & Console
-  runStoredCommandInteractive: (command: CommandItem, explicitBasePath?: string) => Promise<void>;
+  // Multi-Terminal Tabs & Execution
+  createConsoleTab: () => string;
+  selectConsoleTab: (tabId: string) => void;
+  closeConsoleTab: (tabId: string, runningAction?: "kill" | "background") => Promise<void>;
+  runStoredCommandInteractive: (
+    command: CommandItem,
+    optionsOrBasePath?:
+      | string
+      | {
+          explicitBasePath?: string;
+          launchMode?: LaunchMode;
+          openInNewTab?: boolean;
+          respectExplicitCaptured?: boolean;
+        }
+  ) => Promise<ExecutionRecord | null>;
   runAdhocCommandInteractive: (params: {
     commandText: string;
     engine: EngineType;
     explicitBasePath?: string;
-  }) => Promise<void>;
+    launchMode?: LaunchMode;
+    openInNewTab?: boolean;
+    respectExplicitCaptured?: boolean;
+  }) => Promise<ExecutionRecord | null>;
   executeDirect: (params: {
     engine: EngineType;
     commandText: string;
@@ -187,6 +283,10 @@ interface OmniStore {
     commandId: string | null;
     projectId: string | null;
     triggeredBy: "user" | "ai";
+    launchMode?: LaunchMode;
+    openInNewTab?: boolean;
+    tabTitle?: string;
+    respectExplicitCaptured?: boolean;
   }) => Promise<ExecutionRecord>;
   stopActiveExecution: (executionId?: string) => Promise<void>;
   sendStdinToActive: (input: string) => Promise<void>;
@@ -229,7 +329,9 @@ interface OmniStore {
   }) => Promise<void>;
   testProviderById: (providerId: string, apiKeyOverride?: string) => Promise<ConnectionTestResult>;
 
-  // AI Assistant
+  // AI Assistant & Multi-Chat Sessions
+  selectChatSession: (chatId: string | null) => Promise<void>;
+  deleteChatSession: (chatId: string) => Promise<void>;
   sendChatMessage: (text: string, mentions?: ChatMentionItem[]) => Promise<void>;
   stopAgentTurn: () => void;
   explainExecutionError: (executionId: string) => Promise<void>;
@@ -276,7 +378,11 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
   consoleHeight: 248,
   lastUsedGlobalBasePath: null,
   chatMessages: [],
+  chatSessions: [],
+  activeChatId: null,
 
+  consoleTabs: [INITIAL_TAB],
+  activeConsoleTabId: INITIAL_TAB.tabId,
   activeExecutionId: null,
   consoleTab: "console",
   consoleLinesByExec: {},
@@ -309,16 +415,25 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
   toasts: [],
 
   initialize: async () => {
-    const [projects, commands, settings, executions, session, engines, storageRoot] =
-      await Promise.all([
-        runtimeBridge.loadProjects(),
-        runtimeBridge.loadCommands(),
-        runtimeBridge.loadSettings(),
-        runtimeBridge.loadExecutions(),
-        runtimeBridge.loadSession(),
-        runtimeBridge.listAvailableEngines(),
-        runtimeBridge.getStorageRoot(),
-      ]);
+    const [
+      projects,
+      commands,
+      settings,
+      executions,
+      session,
+      chatSessionsFile,
+      engines,
+      storageRoot,
+    ] = await Promise.all([
+      runtimeBridge.loadProjects(),
+      runtimeBridge.loadCommands(),
+      runtimeBridge.loadSettings(),
+      runtimeBridge.loadExecutions(),
+      runtimeBridge.loadSession(),
+      runtimeBridge.loadChatSessions(),
+      runtimeBridge.listAvailableEngines(),
+      runtimeBridge.getStorageRoot(),
+    ]);
 
     const resolvedSelectedId =
       session.selectedProjectId && projects.some((p) => p.id === session.selectedProjectId)
@@ -327,6 +442,23 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
     const activeProject = projects.find((p) => p.id === resolvedSelectedId);
 
     applyThemeClass(settings.theme);
+
+    const sortedChats = [...(chatSessionsFile.chats ?? [])].sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    );
+    const activeChat =
+      chatSessionsFile.activeChatId
+        ? sortedChats.find((c) => c.id === chatSessionsFile.activeChatId) ?? null
+        : sortedChats[0] ?? null;
+
+    const initialMessages =
+      activeChat?.messages ??
+      (Array.isArray(session.chatMessages) ? session.chatMessages : []);
+
+    const firstTab: ConsoleTab = {
+      ...createIdleConsoleTab(1, activeProject?.defaultEngine ?? "powershell"),
+      tabId: INITIAL_TAB.tabId,
+    };
 
     set({
       initialized: true,
@@ -341,8 +473,12 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
       aiDrawerOpen: session.aiDrawerOpen ?? true,
       consoleHeight: session.consoleHeight || 248,
       lastUsedGlobalBasePath: session.lastUsedGlobalBasePath ?? null,
-      chatMessages: Array.isArray(session.chatMessages) ? session.chatMessages : [],
-      activeExecutionId: executions[0]?.id ?? null,
+      chatMessages: initialMessages,
+      chatSessions: sortedChats,
+      activeChatId: activeChat?.id ?? null,
+      consoleTabs: [firstTab],
+      activeConsoleTabId: firstTab.tabId,
+      activeExecutionId: firstTab.executionId,
     });
 
     const unsubEvents = await runtimeBridge.subscribeExecutionEvents(
@@ -357,30 +493,109 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
             timestamp: c.timestamp,
           }));
           const merged = [...prev, ...incoming];
-          const bounded = merged.length > 25000 ? merged.slice(merged.length - 25000) : merged;
+          const bounded =
+            merged.length > MAX_TAB_OUTPUT_LINES
+              ? merged.slice(merged.length - MAX_TAB_OUTPUT_LINES)
+              : merged;
+
+          // Route execution:output strictly by executionId into matching consoleTabs & transcript runs
+          let tabUpdated = false;
+          const nextTabs = state.consoleTabs.map((tab) => {
+            const matchesTab =
+              tab.executionId === batch.executionId ||
+              tab.runs.some((r) => r.executionId === batch.executionId);
+            if (!matchesTab) return tab;
+            tabUpdated = true;
+            const nextLines = [...tab.outputLines, ...incoming];
+            const nextRuns = trimRunsToMaxLines(
+              tab.runs.map((r) =>
+                r.executionId === batch.executionId
+                  ? { ...r, lines: [...r.lines, ...incoming] }
+                  : r
+              ),
+              MAX_TAB_OUTPUT_LINES
+            );
+            return {
+              ...tab,
+              outputLines:
+                nextLines.length > MAX_TAB_OUTPUT_LINES
+                  ? nextLines.slice(nextLines.length - MAX_TAB_OUTPUT_LINES)
+                  : nextLines,
+              runs: nextRuns,
+            };
+          });
+
           return {
             consoleLinesByExec: {
               ...state.consoleLinesByExec,
               [batch.executionId]: bounded,
             },
+            ...(tabUpdated ? { consoleTabs: nextTabs } : {}),
           };
         });
       },
       (finished: ExecutionFinishedEvent) => {
-        set((state) => ({
-          executions: state.executions.map((ex) =>
-            ex.id === finished.executionId
-              ? {
-                  ...ex,
-                  status: finished.status,
-                  exitCode: finished.exitCode,
-                  durationMs: finished.durationMs,
-                }
-              : ex
-          ),
-        }));
+        const finishedAtIso = new Date().toISOString();
+        set((state) => {
+          const nextTabs = state.consoleTabs.map((tab) => {
+            const hasRun = tab.runs.some((r) => r.executionId === finished.executionId);
+            if (tab.executionId !== finished.executionId && !hasRun) return tab;
+            const nextRuns = hasRun
+              ? tab.runs.map((r) =>
+                  r.executionId === finished.executionId
+                    ? {
+                        ...r,
+                        status: finished.status,
+                        exitCode: finished.exitCode,
+                        durationMs: finished.durationMs,
+                      }
+                    : r
+                )
+              : tab.runs;
+            if (tab.executionId === finished.executionId) {
+              return {
+                ...tab,
+                status: finished.status,
+                exitCode: finished.exitCode,
+                durationMs: finished.durationMs,
+                finishedAt: finishedAtIso,
+                runs: nextRuns,
+              };
+            }
+            return {
+              ...tab,
+              runs: nextRuns,
+            };
+          });
+          return {
+            executions: state.executions.map((ex) =>
+              ex.id === finished.executionId
+                ? {
+                    ...ex,
+                    status: finished.status,
+                    exitCode: finished.exitCode,
+                    durationMs: finished.durationMs,
+                  }
+                : ex
+            ),
+            consoleTabs: nextTabs,
+          };
+        });
       }
     );
+
+    const unsubStateChanged = await runtimeBridge.subscribeStateChanged((evt) => {
+      void get().syncFromBackend(evt.scope);
+    });
+
+    const unsubFocusStudio = await runtimeBridge.subscribeFocusStudio((evt) => {
+      void get().focusStudioTarget(evt);
+    });
+
+    const pendingFocus = await runtimeBridge.consumePendingStudioFocus();
+    if (pendingFocus) {
+      void get().focusStudioTarget(pendingFocus);
+    }
 
     const handleBeforeUnload = () => {
       void runtimeBridge.saveSession(buildSessionSnapshot(get()));
@@ -388,22 +603,19 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
     window.addEventListener("beforeunload", handleBeforeUnload);
 
     let unlistenTauriUnload: (() => void) | null = null;
-    let unlistenTauriLauncher: (() => void) | null = null;
     if (runtimeBridge.isTauri()) {
       const { listen } = await import("@tauri-apps/api/event");
       unlistenTauriUnload = await listen("omnicommand:before-unload", () => {
         void get().flushSession();
       });
-      unlistenTauriLauncher = await listen("omnicommand:open-launcher", () => {
-        set({ launcherOpen: true });
-      });
     }
 
     return () => {
       unsubEvents();
+      unsubStateChanged();
+      unsubFocusStudio();
       window.removeEventListener("beforeunload", handleBeforeUnload);
       unlistenTauriUnload?.();
-      unlistenTauriLauncher?.();
     };
   },
 
@@ -421,6 +633,82 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
         selectedProjectId: selectedStillExists ? s.selectedProjectId : null,
       };
     });
+  },
+
+  syncFromBackend: async (scope = "all") => {
+    const syncAll = scope === "all";
+    const [projects, commands, settings, executions, chatSessionsFile] = await Promise.all([
+      syncAll || scope === "projects" ? runtimeBridge.loadProjects() : Promise.resolve(null),
+      syncAll || scope === "commands" ? runtimeBridge.loadCommands() : Promise.resolve(null),
+      syncAll || scope === "settings" ? runtimeBridge.loadSettings() : Promise.resolve(null),
+      syncAll || scope === "executions" ? runtimeBridge.loadExecutions() : Promise.resolve(null),
+      syncAll || scope === "chats" ? runtimeBridge.loadChatSessions() : Promise.resolve(null),
+    ]);
+
+    if (settings) {
+      applyThemeClass(settings.theme);
+    }
+
+    set((s) => {
+      const nextProjects = projects ?? s.projects;
+      const nextSelectedProjectId =
+        s.selectedProjectId !== null && nextProjects.some((p) => p.id === s.selectedProjectId)
+          ? s.selectedProjectId
+          : null;
+
+      let nextChatSessions = s.chatSessions;
+      let nextChatMessages = s.chatMessages;
+      let nextActiveChatId = s.activeChatId;
+
+      if (chatSessionsFile) {
+        nextChatSessions = [...(chatSessionsFile.chats ?? [])].sort((a, b) =>
+          b.updatedAt.localeCompare(a.updatedAt)
+        );
+        if (!s.aiBusy && s.activeChatId) {
+          const matching = nextChatSessions.find((c) => c.id === s.activeChatId);
+          if (matching) {
+            nextChatMessages = matching.messages;
+          } else {
+            nextActiveChatId = null;
+            nextChatMessages = [];
+          }
+        }
+      }
+
+      return {
+        ...(projects ? { projects: nextProjects, selectedProjectId: nextSelectedProjectId } : {}),
+        ...(commands ? { commands } : {}),
+        ...(settings ? { settings } : {}),
+        ...(executions ? { executions } : {}),
+        ...(chatSessionsFile
+          ? {
+              chatSessions: nextChatSessions,
+              chatMessages: nextChatMessages,
+              activeChatId: nextActiveChatId,
+            }
+          : {}),
+      };
+    });
+  },
+
+  focusStudioTarget: async (evt) => {
+    await get().syncFromBackend("all");
+    if (evt.chatId) {
+      const match = get().chatSessions.find((c) => c.id === evt.chatId);
+      if (match) {
+        set((s) => ({
+          chatSessionId: s.chatSessionId + 1,
+          activeChatId: match.id,
+          chatMessages: match.messages,
+          aiDrawerOpen: true,
+        }));
+      } else {
+        set({ aiDrawerOpen: true });
+      }
+    }
+    if (evt.executionId) {
+      await get().inspectExecutionRecord(evt.executionId);
+    }
   },
 
   flushSession: async () => {
@@ -463,7 +751,7 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
   },
 
   setConsoleHeight: (height) => {
-    const clamped = Math.max(150, Math.min(540, height));
+    const clamped = Math.max(140, Math.min(680, Math.round(height)));
     set({ consoleHeight: clamped });
     scheduleSessionPersist(get);
   },
@@ -563,6 +851,7 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
       alias: input.alias.trim() || input.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-"),
       command: input.command.trim(),
       engine: input.engine,
+      launchMode: input.launchMode ?? resolveEffectiveLaunchMode(input.command.trim()).mode,
       riskLevel: input.riskLevel,
       runPolicy: input.runPolicy,
       aiAllowed: input.aiAllowed,
@@ -601,6 +890,7 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
           .replace(/[^a-z0-9]+/g, "-"),
       command: item.command.trim(),
       engine: item.engine,
+      launchMode: item.launchMode ?? resolveEffectiveLaunchMode(item.command.trim()).mode,
       riskLevel: item.riskLevel,
       runPolicy: item.runPolicy,
       aiAllowed: item.aiAllowed,
@@ -663,7 +953,66 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
     await get().updateCommand(commandId, { aiAllowed: !existing.aiAllowed });
   },
 
-  runStoredCommandInteractive: async (command, explicitBasePath) => {
+  createConsoleTab: () => {
+    const current = get().consoleTabs;
+    const nextIdx = current.length + 1;
+    const newTab = createIdleConsoleTab(nextIdx, get().activeEngineOverride);
+    set({
+      consoleTabs: [...current, newTab],
+      activeConsoleTabId: newTab.tabId,
+      activeExecutionId: null,
+      consoleTab: "console",
+    });
+    return newTab.tabId;
+  },
+
+  selectConsoleTab: (tabId) => {
+    const target = get().consoleTabs.find((t) => t.tabId === tabId);
+    if (!target) return;
+    set({
+      activeConsoleTabId: target.tabId,
+      activeExecutionId: target.executionId,
+      consoleTab: "console",
+    });
+  },
+
+  closeConsoleTab: async (tabId, runningAction) => {
+    const target = get().consoleTabs.find((t) => t.tabId === tabId);
+    if (!target) return;
+
+    if (target.status === "running" && runningAction === "kill" && target.executionId) {
+      await get().stopActiveExecution(target.executionId);
+    }
+
+    set((state) => {
+      const remaining = state.consoleTabs.filter((t) => t.tabId !== tabId);
+      if (remaining.length === 0) {
+        const fresh = createIdleConsoleTab(1, state.activeEngineOverride);
+        return {
+          consoleTabs: [fresh],
+          activeConsoleTabId: fresh.tabId,
+          activeExecutionId: null,
+        };
+      }
+      const nextActive =
+        state.activeConsoleTabId === tabId
+          ? remaining[Math.max(0, state.consoleTabs.findIndex((t) => t.tabId === tabId) - 1)] ??
+            remaining[0]
+          : remaining.find((t) => t.tabId === state.activeConsoleTabId) ?? remaining[0];
+      return {
+        consoleTabs: remaining,
+        activeConsoleTabId: nextActive.tabId,
+        activeExecutionId: nextActive.executionId,
+      };
+    });
+  },
+
+  runStoredCommandInteractive: async (command, optionsOrBasePath) => {
+    const opts =
+      typeof optionsOrBasePath === "string"
+        ? { explicitBasePath: optionsOrBasePath }
+        : optionsOrBasePath ?? {};
+
     let finalCommand = command.command;
     const parsedVars = parseCommandVariables(command.command);
     if (parsedVars.length > 0) {
@@ -674,7 +1023,7 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
         engine: command.engine,
         variables: parsedVars,
       });
-      if (!values) return;
+      if (!values) return null;
       finalCommand = interpolateCommandVariables(command.command, values);
     }
 
@@ -682,10 +1031,10 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
     const guardrail = await runtimeBridge.checkGuardrails(finalCommand);
     if (guardrail.blocked) {
       get().pushToast("error", guardrail.reason ?? "Blocked by security guardrail.");
-      return;
+      return null;
     }
 
-    let basePath = explicitBasePath ?? null;
+    let basePath = opts.explicitBasePath ?? null;
     if (!basePath && command.projectId) {
       basePath = get().projects.find((p) => p.id === command.projectId)?.basePath ?? null;
     }
@@ -698,7 +1047,7 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
         title: `Choose directory for "${command.name}"`,
         commandName: command.name,
       });
-      if (!basePath) return;
+      if (!basePath) return null;
     }
 
     if (command.riskLevel === "high") {
@@ -711,26 +1060,38 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
         warningReason:
           "This command is marked High Risk and always requires explicit confirmation before execution.",
       });
-      if (!confirmed) return;
+      if (!confirmed) return null;
     }
 
     try {
-      await get().executeDirect({
+      return await get().executeDirect({
         engine: command.engine,
         commandText: finalCommand,
         basePath,
         commandId: command.id,
         projectId: command.projectId,
         triggeredBy: "user",
+        launchMode: opts.launchMode ?? command.launchMode,
+        openInNewTab: opts.openInNewTab,
+        tabTitle: command.name,
+        respectExplicitCaptured: opts.respectExplicitCaptured,
       });
     } catch (err) {
       get().pushToast("error", err instanceof Error ? err.message : String(err));
+      return null;
     }
   },
 
-  runAdhocCommandInteractive: async ({ commandText, engine, explicitBasePath }) => {
+  runAdhocCommandInteractive: async ({
+    commandText,
+    engine,
+    explicitBasePath,
+    launchMode,
+    openInNewTab,
+    respectExplicitCaptured,
+  }) => {
     const trimmed = commandText.trim();
-    if (!trimmed) return;
+    if (!trimmed) return null;
 
     let finalCommand = trimmed;
     const parsedVars = parseCommandVariables(trimmed);
@@ -742,7 +1103,7 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
         engine,
         variables: parsedVars,
       });
-      if (!values) return;
+      if (!values) return null;
       finalCommand = interpolateCommandVariables(trimmed, values);
     }
 
@@ -750,7 +1111,7 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
     const guardrail = await runtimeBridge.checkGuardrails(finalCommand);
     if (guardrail.blocked) {
       get().pushToast("error", guardrail.reason ?? "Blocked by security guardrail.");
-      return;
+      return null;
     }
 
     let basePath = explicitBasePath ?? null;
@@ -763,46 +1124,139 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
         title: "Choose directory for ad-hoc command",
         commandName: finalCommand,
       });
-      if (!basePath) return;
+      if (!basePath) return null;
     }
 
     try {
-      await get().executeDirect({
+      return await get().executeDirect({
         engine,
         commandText: finalCommand,
         basePath,
         commandId: null,
         projectId: get().selectedProjectId,
         triggeredBy: "user",
+        launchMode,
+        openInNewTab,
+        respectExplicitCaptured,
       });
     } catch (err) {
       get().pushToast("error", err instanceof Error ? err.message : String(err));
+      return null;
     }
   },
 
   executeDirect: async (params) => {
+    const effectiveLaunchMode = resolveEffectiveLaunchMode(
+      params.commandText,
+      params.launchMode,
+      params.respectExplicitCaptured ?? false
+    ).mode;
+
     const record = await runtimeBridge.runCommand({
-      ...params,
+      engine: params.engine,
+      commandText: params.commandText,
+      basePath: params.basePath,
+      commandId: params.commandId,
+      projectId: params.projectId,
+      triggeredBy: params.triggeredBy,
+      launchMode: effectiveLaunchMode,
       timeoutSec: get().settings.commandTimeoutSec,
     });
 
-    set((state) => ({
-      executions: [record, ...state.executions.filter((e) => e.id !== record.id)].slice(0, 500),
-      activeExecutionId: record.id,
-      consoleTab: "console",
-      lastUsedGlobalBasePath:
-        params.projectId === null ? params.basePath : state.lastUsedGlobalBasePath,
-      consoleLinesByExec: {
-        ...state.consoleLinesByExec,
-        [record.id]: [],
-      },
-    }));
+    const isDetached = (record.launchMode ?? effectiveLaunchMode) === "detached";
+    const tabTitle = formatTabTitle(params.tabTitle ?? params.commandText);
+
+    const newRun: ConsoleTranscriptRun = {
+      executionId: record.id,
+      commandText: params.commandText,
+      basePath: params.basePath,
+      engine: params.engine,
+      isDetached,
+      status: record.status,
+      startedAt: record.startedAt,
+      exitCode: record.exitCode,
+      durationMs: record.durationMs,
+      lines: [],
+    };
+
+    set((state) => {
+      const activeTab = state.consoleTabs.find((t) => t.tabId === state.activeConsoleTabId);
+      const shouldReuseActive =
+        !params.openInNewTab && Boolean(activeTab) && activeTab!.status !== "running";
+
+      let nextTabs: ConsoleTab[];
+      let targetTabId: string;
+
+      if (shouldReuseActive && activeTab) {
+        targetTabId = activeTab.tabId;
+        nextTabs = state.consoleTabs.map((t) => {
+          if (t.tabId !== activeTab.tabId) return t;
+          const appendedRuns = trimRunsToMaxLines(
+            [...t.runs, newRun],
+            MAX_TAB_OUTPUT_LINES
+          );
+          return {
+            ...t,
+            title: tabTitle,
+            projectId: params.projectId,
+            basePath: params.basePath,
+            engine: params.engine,
+            executionId: record.id,
+            status: record.status,
+            runs: appendedRuns,
+            isDetached,
+            startedAt: record.startedAt,
+            finishedAt: record.status === "running" ? null : record.startedAt,
+            exitCode: record.exitCode,
+            durationMs: record.durationMs,
+          };
+        });
+      } else {
+        const newTab: ConsoleTab = {
+          tabId: `tab_${crypto.randomUUID().slice(0, 8)}`,
+          title: tabTitle,
+          projectId: params.projectId,
+          basePath: params.basePath,
+          engine: params.engine,
+          executionId: record.id,
+          status: record.status,
+          outputLines: [],
+          runs: [newRun],
+          isDetached,
+          startedAt: record.startedAt,
+          finishedAt: record.status === "running" ? null : record.startedAt,
+          exitCode: record.exitCode,
+          durationMs: record.durationMs,
+        };
+        targetTabId = newTab.tabId;
+        nextTabs = [...state.consoleTabs, newTab];
+      }
+
+      return {
+        executions: [record, ...state.executions.filter((e) => e.id !== record.id)].slice(0, 500),
+        consoleTabs: nextTabs,
+        activeConsoleTabId: targetTabId,
+        activeExecutionId: record.id,
+        consoleTab: "console",
+        lastUsedGlobalBasePath:
+          params.projectId === null ? params.basePath : state.lastUsedGlobalBasePath,
+        consoleLinesByExec: {
+          ...state.consoleLinesByExec,
+          [record.id]: state.consoleLinesByExec[record.id] ?? [],
+        },
+      };
+    });
+
+    if (isDetached && record.status === "completed") {
+      get().pushToast("success", `Launched detached: ${tabTitle}`);
+    }
     scheduleSessionPersist(get);
     return record;
   },
 
   stopActiveExecution: async (executionId) => {
-    const targetId = executionId ?? get().activeExecutionId;
+    const activeTab = get().consoleTabs.find((t) => t.tabId === get().activeConsoleTabId);
+    const targetId = executionId ?? activeTab?.executionId ?? get().activeExecutionId;
     if (!targetId) return;
     const stopped = await runtimeBridge.stopExecution(targetId);
     if (stopped) {
@@ -811,7 +1265,8 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
   },
 
   sendStdinToActive: async (input) => {
-    const targetId = get().activeExecutionId;
+    const activeTab = get().consoleTabs.find((t) => t.tabId === get().activeConsoleTabId);
+    const targetId = activeTab?.executionId ?? get().activeExecutionId;
     if (!targetId) return;
     try {
       await runtimeBridge.sendStdin(targetId, input);
@@ -821,22 +1276,64 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
   },
 
   clearActiveConsole: () => {
-    const activeId = get().activeExecutionId;
-    if (!activeId) return;
+    const activeTabId = get().activeConsoleTabId;
+    const activeTabIndex = get().consoleTabs.findIndex((t) => t.tabId === activeTabId);
+    const activeTab = activeTabIndex >= 0 ? get().consoleTabs[activeTabIndex] : null;
+    const activeExecId = activeTab?.executionId ?? get().activeExecutionId;
+    const isTabRunning = activeTab?.status === "running";
+
     set((s) => ({
-      consoleLinesByExec: {
-        ...s.consoleLinesByExec,
-        [activeId]: [],
-      },
+      consoleTabs: s.consoleTabs.map((t, idx) => {
+        if (t.tabId !== activeTabId) return t;
+        if (isTabRunning) {
+          return {
+            ...t,
+            outputLines: [],
+            runs: t.runs.map((r) => ({ ...r, lines: [] })),
+          };
+        }
+        return {
+          ...t,
+          title: `Terminal ${idx + 1}`,
+          executionId: null,
+          status: "idle",
+          startedAt: null,
+          finishedAt: null,
+          durationMs: 0,
+          exitCode: null,
+          outputLines: [],
+          runs: [],
+          isDetached: false,
+        };
+      }),
+      ...(isTabRunning ? {} : { activeExecutionId: null }),
+      ...(activeExecId
+        ? {
+            consoleLinesByExec: {
+              ...s.consoleLinesByExec,
+              [activeExecId]: [],
+            },
+          }
+        : {}),
     }));
   },
 
   inspectExecutionRecord: async (executionId) => {
-    set({ activeExecutionId: executionId, consoleTab: "console" });
-    const existing = get().consoleLinesByExec[executionId];
-    if (!existing || existing.length === 0) {
+    const state = get();
+    const record = state.executions.find((e) => e.id === executionId);
+    const existingTab = state.consoleTabs.find(
+      (t) => t.executionId === executionId || t.runs.some((r) => r.executionId === executionId)
+    );
+
+    const existingRunLines =
+      existingTab?.runs.find((r) => r.executionId === executionId)?.lines ?? [];
+    let loadedLines =
+      state.consoleLinesByExec[executionId] ??
+      (existingRunLines.length > 0 ? existingRunLines : existingTab?.outputLines ?? []);
+
+    if (loadedLines.length === 0) {
       const raw = await runtimeBridge.getExecutionLog(executionId);
-      const lines: ConsoleLine[] = raw
+      const parsed: ConsoleLine[] = raw
         ? raw.split(/\r?\n/).map((text, idx) => ({
             id: `${executionId}_hist_${idx}`,
             executionId,
@@ -845,13 +1342,116 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
             timestamp: "",
           }))
         : [];
-      set((s) => ({
+      loadedLines =
+        parsed.length > MAX_TAB_OUTPUT_LINES
+          ? parsed.slice(parsed.length - MAX_TAB_OUTPUT_LINES)
+          : parsed;
+    }
+
+    const inspectedRun: ConsoleTranscriptRun = {
+      executionId,
+      commandText: record?.commandText ?? executionId,
+      basePath: record?.basePath ?? "",
+      engine: record?.engine ?? "powershell",
+      isDetached: record?.launchMode === "detached",
+      status: record?.status ?? "completed",
+      startedAt: record?.startedAt ?? new Date().toISOString(),
+      exitCode: record?.exitCode ?? null,
+      durationMs: record?.durationMs ?? 0,
+      lines: loadedLines,
+    };
+
+    set((s) => {
+      if (existingTab) {
+        return {
+          activeConsoleTabId: existingTab.tabId,
+          activeExecutionId: executionId,
+          consoleTab: "console",
+          consoleTabs: s.consoleTabs.map((t) => {
+            if (t.tabId !== existingTab.tabId) return t;
+            const hasRun = t.runs.some((r) => r.executionId === executionId);
+            return {
+              ...t,
+              outputLines: loadedLines,
+              runs: hasRun
+                ? t.runs.map((r) =>
+                    r.executionId === executionId ? { ...r, lines: loadedLines } : r
+                  )
+                : [...t.runs, inspectedRun],
+            };
+          }),
+          consoleLinesByExec: {
+            ...s.consoleLinesByExec,
+            [executionId]: loadedLines,
+          },
+        };
+      }
+
+      const activeTab = s.consoleTabs.find((t) => t.tabId === s.activeConsoleTabId);
+      const canReuse =
+        Boolean(activeTab) && activeTab!.status !== "running" && activeTab!.runs.length === 0;
+      const title = formatTabTitle(record?.commandText ?? executionId);
+
+      if (canReuse && activeTab) {
+        return {
+          activeConsoleTabId: activeTab.tabId,
+          activeExecutionId: executionId,
+          consoleTab: "console",
+          consoleTabs: s.consoleTabs.map((t) =>
+            t.tabId === activeTab.tabId
+              ? {
+                  ...t,
+                  title,
+                  projectId: record?.projectId ?? null,
+                  basePath: record?.basePath ?? null,
+                  engine: record?.engine ?? t.engine,
+                  executionId,
+                  status: record?.status ?? "completed",
+                  outputLines: loadedLines,
+                  runs: [inspectedRun],
+                  isDetached: record?.launchMode === "detached",
+                  startedAt: record?.startedAt ?? null,
+                  finishedAt: record && record.status !== "running" ? record.startedAt : null,
+                  exitCode: record?.exitCode ?? null,
+                  durationMs: record?.durationMs ?? 0,
+                }
+              : t
+          ),
+          consoleLinesByExec: {
+            ...s.consoleLinesByExec,
+            [executionId]: loadedLines,
+          },
+        };
+      }
+
+      const newTab: ConsoleTab = {
+        tabId: `tab_${crypto.randomUUID().slice(0, 8)}`,
+        title,
+        projectId: record?.projectId ?? null,
+        basePath: record?.basePath ?? null,
+        engine: record?.engine ?? "powershell",
+        executionId,
+        status: record?.status ?? "completed",
+        outputLines: loadedLines,
+        runs: [inspectedRun],
+        isDetached: record?.launchMode === "detached",
+        startedAt: record?.startedAt ?? null,
+        finishedAt: record && record.status !== "running" ? record.startedAt : null,
+        exitCode: record?.exitCode ?? null,
+        durationMs: record?.durationMs ?? 0,
+      };
+
+      return {
+        consoleTabs: [...s.consoleTabs, newTab],
+        activeConsoleTabId: newTab.tabId,
+        activeExecutionId: executionId,
+        consoleTab: "console",
         consoleLinesByExec: {
           ...s.consoleLinesByExec,
-          [executionId]: lines,
+          [executionId]: loadedLines,
         },
-      }));
-    }
+      };
+    });
   },
 
   requestGlobalBasePath: (req) => {
@@ -1061,6 +1661,48 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
     }
   },
 
+  selectChatSession: async (chatId) => {
+    get().stopAgentTurn();
+    const target = chatId ? get().chatSessions.find((c) => c.id === chatId) ?? null : null;
+    set((s) => ({
+      chatSessionId: s.chatSessionId + 1,
+      activeAgentAbortController: null,
+      aiBusy: false,
+      activeChatId: target?.id ?? null,
+      chatMessages: target ? target.messages : [],
+      aiLiveTraces: [],
+      aiStreamingText: "",
+      aiLiveOptionCards: [],
+      aiLiveSuggestions: [],
+      aiLiveExportedTemplates: [],
+      pendingOptionPrompt: null,
+    }));
+    await runtimeBridge.setActiveChatSession(target?.id ?? null);
+    scheduleSessionPersist(get);
+  },
+
+  deleteChatSession: async (chatId) => {
+    const updated = await runtimeBridge.deleteChatSession(chatId);
+    const sorted = [...updated.chats].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const wasActive = get().activeChatId === chatId;
+    if (wasActive) {
+      get().stopAgentTurn();
+    }
+    set((s) => ({
+      chatSessions: sorted,
+      ...(wasActive
+        ? {
+            chatSessionId: s.chatSessionId + 1,
+            activeChatId: null,
+            chatMessages: [],
+            aiBusy: false,
+            aiLiveTraces: [],
+            aiStreamingText: "",
+          }
+        : {}),
+    }));
+  },
+
   sendChatMessage: async (text, explicitMentions = []) => {
     const trimmed = text.trim();
     if (!trimmed || get().aiBusy) return;
@@ -1136,10 +1778,25 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
 
     const abortController = new AbortController();
     const sessionId = get().chatSessionId;
+    const currentChatId = get().activeChatId ?? `chat_${crypto.randomUUID().slice(0, 8)}`;
 
     const historyBefore = get().chatMessages;
-    set({
-      chatMessages: [...historyBefore, userMsg],
+    const nextWithUser = [...historyBefore, userMsg];
+    const nowIso = new Date().toISOString();
+    const userChatSession: ChatSession = {
+      id: currentChatId,
+      title: deriveChatTitle(nextWithUser),
+      updatedAt: nowIso,
+      messages: nextWithUser.slice(-60),
+    };
+
+    set((s) => ({
+      activeChatId: currentChatId,
+      chatMessages: nextWithUser,
+      chatSessions: [
+        userChatSession,
+        ...s.chatSessions.filter((c) => c.id !== currentChatId),
+      ],
       activeAgentAbortController: abortController,
       aiBusy: true,
       aiLiveTraces: [],
@@ -1149,7 +1806,8 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
       aiLiveExportedTemplates: [],
       pendingOptionPrompt: null,
       aiDrawerOpen: true,
-    });
+    }));
+    void runtimeBridge.upsertChatSession(userChatSession);
     scheduleSessionPersist(get);
 
     const waitForExecution = (executionId: string): Promise<ExecutionRecord> => {
@@ -1282,6 +1940,23 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
                 ),
               };
             });
+            const cid = get().activeChatId;
+            const msgs = get().chatMessages;
+            if (cid && msgs.length > 0) {
+              const updatedSession: ChatSession = {
+                id: cid,
+                title: deriveChatTitle(msgs),
+                updatedAt: new Date().toISOString(),
+                messages: msgs.slice(-60),
+              };
+              set((s) => ({
+                chatSessions: [
+                  updatedSession,
+                  ...s.chatSessions.filter((c) => c.id !== cid),
+                ],
+              }));
+              void runtimeBridge.upsertChatSession(updatedSession);
+            }
             scheduleSessionPersist(get);
           }
         }
@@ -1446,17 +2121,28 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
         suggestionsLoading: shouldRunAdvisor || undefined,
       };
 
-      set((s) => ({
-        chatMessages: [...s.chatMessages, assistantMsg],
-        activeAgentAbortController: null,
-        aiBusy: false,
-        aiLiveTraces: [],
-        aiStreamingText: "",
-        aiLiveOptionCards: [],
-        aiLiveSuggestions: [],
-        aiLiveExportedTemplates: [],
-        pendingOptionPrompt: null,
-      }));
+      set((s) => {
+        const nextMessages = [...s.chatMessages, assistantMsg];
+        const persisted: ChatSession = {
+          id: currentChatId,
+          title: deriveChatTitle(nextMessages),
+          updatedAt: new Date().toISOString(),
+          messages: nextMessages.slice(-60),
+        };
+        void runtimeBridge.upsertChatSession(persisted);
+        return {
+          chatMessages: nextMessages,
+          chatSessions: [persisted, ...s.chatSessions.filter((c) => c.id !== currentChatId)],
+          activeAgentAbortController: null,
+          aiBusy: false,
+          aiLiveTraces: [],
+          aiStreamingText: "",
+          aiLiveOptionCards: [],
+          aiLiveSuggestions: [],
+          aiLiveExportedTemplates: [],
+          pendingOptionPrompt: null,
+        };
+      });
       scheduleSessionPersist(get);
 
       // Fire Advisor Sub-Agent asynchronously in background without blocking the primary turn
@@ -1494,17 +2180,28 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
         timestamp: new Date().toISOString(),
         toolTraces: get().aiLiveTraces.length > 0 ? get().aiLiveTraces : undefined,
       };
-      set((s) => ({
-        chatMessages: [...s.chatMessages, errMsg],
-        activeAgentAbortController: null,
-        aiBusy: false,
-        aiLiveTraces: [],
-        aiStreamingText: "",
-        aiLiveOptionCards: [],
-        aiLiveSuggestions: [],
-        aiLiveExportedTemplates: [],
-        pendingOptionPrompt: null,
-      }));
+      set((s) => {
+        const nextMessages = [...s.chatMessages, errMsg];
+        const persisted: ChatSession = {
+          id: currentChatId,
+          title: deriveChatTitle(nextMessages),
+          updatedAt: new Date().toISOString(),
+          messages: nextMessages.slice(-60),
+        };
+        void runtimeBridge.upsertChatSession(persisted);
+        return {
+          chatMessages: nextMessages,
+          chatSessions: [persisted, ...s.chatSessions.filter((c) => c.id !== currentChatId)],
+          activeAgentAbortController: null,
+          aiBusy: false,
+          aiLiveTraces: [],
+          aiStreamingText: "",
+          aiLiveOptionCards: [],
+          aiLiveSuggestions: [],
+          aiLiveExportedTemplates: [],
+          pendingOptionPrompt: null,
+        };
+      });
       scheduleSessionPersist(get);
     }
   },
@@ -1677,19 +2374,6 @@ export const useOmniStore = create<OmniStore>((set, get) => ({
   },
 
   clearChatHistory: () => {
-    get().stopAgentTurn();
-    set((s) => ({
-      chatSessionId: s.chatSessionId + 1,
-      activeAgentAbortController: null,
-      aiBusy: false,
-      chatMessages: [],
-      aiLiveTraces: [],
-      aiStreamingText: "",
-      aiLiveOptionCards: [],
-      aiLiveSuggestions: [],
-      aiLiveExportedTemplates: [],
-      pendingOptionPrompt: null,
-    }));
-    scheduleSessionPersist(get);
+    void get().selectChatSession(null);
   },
 }));

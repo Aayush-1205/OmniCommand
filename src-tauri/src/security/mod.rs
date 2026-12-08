@@ -3,6 +3,9 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use std::path::Path;
+use zeroize::Zeroizing;
+
+pub const DPAPI_V2_ENTROPY: &[u8] = b"OmniCommand-Vault-v2";
 
 static DESTRUCTIVE_RULES: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
     vec![
@@ -27,8 +30,10 @@ static DESTRUCTIVE_RULES: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
         ),
         (
             "powershell_encoded_command",
-            Regex::new(r"(?i)\s-(e|ec|enc|enco|encod|encode|encoded|encodedcommand)\s+[a-z0-9+/=]{8,}")
-                .unwrap(),
+            Regex::new(
+                r"(?i)\s-(e|ec|enc|enco|encod|encode|encoded|encodedcommand)\s+[a-z0-9+/=]{8,}",
+            )
+            .unwrap(),
         ),
         (
             "registry_delete_hklm",
@@ -47,6 +52,20 @@ const PROTECTED_WINDOWS_PREFIXES: &[&str] = &[
     r"c:\program files (x86)",
     r"c:\programdata\microsoft\windows",
 ];
+
+/// Returns a masked suffix hint (e.g. `••••a1b2`) safe for display in Settings UI.
+pub fn mask_secret_hint(plaintext: &str) -> String {
+    let trimmed = plaintext.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() >= 4 {
+        let suffix: String = chars[chars.len() - 4..].iter().collect();
+        format!("••••{suffix}")
+    } else if !chars.is_empty() {
+        "••••".to_string()
+    } else {
+        String::new()
+    }
+}
 
 /// Non-bypassable Rust-side destructive command validator.
 pub fn validate_command_guardrails(command: &str) -> GuardrailCheckResult {
@@ -192,10 +211,14 @@ pub fn validate_provider_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Structured DPAPI decryption outcome so moving `settings.json` between
-/// Windows machines degrades gracefully instead of crashing startup.
+/// Structured DPAPI decryption outcome using `Zeroizing<String>` so plaintext
+/// keys are wiped from memory immediately after use and legacy v1 blobs can
+/// be transparently upgraded to v2 entropy.
 pub enum SecretDecryptOutcome {
-    Decrypted(String),
+    Decrypted {
+        secret: Zeroizing<String>,
+        migrated_from_v1: bool,
+    },
     Missing,
     Failed(String),
 }
@@ -203,7 +226,7 @@ pub enum SecretDecryptOutcome {
 impl SecretDecryptOutcome {
     pub fn to_status(&self) -> (SecretStatus, Option<String>) {
         match self {
-            SecretDecryptOutcome::Decrypted(_) => (SecretStatus::Configured, None),
+            SecretDecryptOutcome::Decrypted { .. } => (SecretStatus::Configured, None),
             SecretDecryptOutcome::Missing => (SecretStatus::Missing, None),
             SecretDecryptOutcome::Failed(msg) => (SecretStatus::DecryptFailed, Some(msg.clone())),
         }
@@ -220,11 +243,18 @@ pub fn encrypt_secret_dpapi(plaintext: &str) -> Result<String, String> {
         return Err("Secret cannot be empty".to_string());
     }
 
-    let mut input_bytes = plaintext.as_bytes().to_vec();
+    let mut input_bytes = Zeroizing::new(plaintext.as_bytes().to_vec());
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: input_bytes.len() as u32,
         pbData: input_bytes.as_mut_ptr(),
     };
+
+    let mut entropy_bytes = DPAPI_V2_ENTROPY.to_vec();
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: entropy_bytes.len() as u32,
+        pbData: entropy_bytes.as_mut_ptr(),
+    };
+
     let mut out_blob = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: ptr::null_mut(),
@@ -234,7 +264,7 @@ pub fn encrypt_secret_dpapi(plaintext: &str) -> Result<String, String> {
         CryptProtectData(
             &in_blob,
             windows::core::PCWSTR::null(),
-            None,
+            Some(&entropy_blob as *const CRYPT_INTEGER_BLOB),
             None,
             None,
             0, // CurrentUser scope
@@ -250,11 +280,64 @@ pub fn encrypt_secret_dpapi(plaintext: &str) -> Result<String, String> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn decrypt_secret_dpapi(ciphertext_b64: Option<&str>) -> SecretDecryptOutcome {
+fn try_unprotect_dpapi(
+    raw: &[u8],
+    entropy: Option<&[u8]>,
+) -> Result<Zeroizing<String>, ()> {
     use std::ptr;
     use windows::Win32::Foundation::LocalFree;
     use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    use zeroize::Zeroize;
 
+    let mut input = raw.to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: input.len() as u32,
+        pbData: input.as_mut_ptr(),
+    };
+
+    let mut entropy_buf = entropy.map(|e| e.to_vec());
+    let entropy_blob = entropy_buf.as_mut().map(|buf| CRYPT_INTEGER_BLOB {
+        cbData: buf.len() as u32,
+        pbData: buf.as_mut_ptr(),
+    });
+
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+
+    unsafe {
+        if CryptUnprotectData(
+            &in_blob,
+            None,
+            entropy_blob
+                .as_ref()
+                .map(|b| b as *const CRYPT_INTEGER_BLOB),
+            None,
+            None,
+            0,
+            &mut out_blob,
+        )
+        .is_err()
+        {
+            return Err(());
+        }
+
+        let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+        let mut owned = Zeroizing::new(slice.to_vec());
+        // Scrub Win32 heap plaintext copy before freeing
+        slice.zeroize();
+        let _ = LocalFree(windows::Win32::Foundation::HLOCAL(out_blob.pbData.cast()));
+
+        match String::from_utf8(std::mem::take(&mut *owned)) {
+            Ok(secret) => Ok(Zeroizing::new(secret)),
+            Err(_) => Err(()),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn decrypt_secret_dpapi(ciphertext_b64: Option<&str>) -> SecretDecryptOutcome {
     let Some(b64) = ciphertext_b64 else {
         return SecretDecryptOutcome::Missing;
     };
@@ -262,46 +345,41 @@ pub fn decrypt_secret_dpapi(ciphertext_b64: Option<&str>) -> SecretDecryptOutcom
         return SecretDecryptOutcome::Missing;
     }
 
-    let Ok(mut raw) = BASE64.decode(b64.trim()) else {
+    let Ok(raw) = BASE64.decode(b64.trim()) else {
         return SecretDecryptOutcome::Failed(
             "Stored API key is corrupted and requires re-entry on this machine.".to_string(),
         );
     };
 
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: raw.len() as u32,
-        pbData: raw.as_mut_ptr(),
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: ptr::null_mut(),
-    };
-
-    unsafe {
-        if CryptUnprotectData(&in_blob, None, None, None, None, 0, &mut out_blob).is_err() {
-            return SecretDecryptOutcome::Failed(
-                "Key encrypted under a different Windows user/machine; please re-enter this API key."
-                    .to_string(),
-            );
-        }
-
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let result = String::from_utf8(slice.to_vec());
-        let _ = LocalFree(windows::Win32::Foundation::HLOCAL(out_blob.pbData.cast()));
-
-        match result {
-            Ok(secret) => SecretDecryptOutcome::Decrypted(secret),
-            Err(_) => SecretDecryptOutcome::Failed(
-                "Decrypted secret is not valid UTF-8; please re-enter this API key.".to_string(),
-            ),
-        }
+    // 1. Try v2 app-specific entropy first
+    if let Ok(secret) = try_unprotect_dpapi(&raw, Some(DPAPI_V2_ENTROPY)) {
+        return SecretDecryptOutcome::Decrypted {
+            secret,
+            migrated_from_v1: false,
+        };
     }
+
+    // 2. Backward-compatible fallback: try v1 (no entropy) and signal silent re-encryption
+    if let Ok(secret) = try_unprotect_dpapi(&raw, None) {
+        return SecretDecryptOutcome::Decrypted {
+            secret,
+            migrated_from_v1: true,
+        };
+    }
+
+    SecretDecryptOutcome::Failed(
+        "Key encrypted under a different Windows user/machine; please re-enter this API key."
+            .to_string(),
+    )
 }
 
 /// Non-Windows fallback so `cargo check` works on Linux/macOS CI runners.
 #[cfg(not(target_os = "windows"))]
 pub fn encrypt_secret_dpapi(plaintext: &str) -> Result<String, String> {
-    Ok(format!("dpapi-stub:{}", BASE64.encode(plaintext.as_bytes())))
+    Ok(format!(
+        "dpapi-v2-stub:{}",
+        BASE64.encode(plaintext.as_bytes())
+    ))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -309,13 +387,23 @@ pub fn decrypt_secret_dpapi(ciphertext_b64: Option<&str>) -> SecretDecryptOutcom
     let Some(raw) = ciphertext_b64 else {
         return SecretDecryptOutcome::Missing;
     };
-    if raw.trim().is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return SecretDecryptOutcome::Missing;
     }
-    let payload = raw.strip_prefix("dpapi-stub:").unwrap_or(raw);
+    let (payload, migrated_from_v1) = if let Some(v2) = trimmed.strip_prefix("dpapi-v2-stub:") {
+        (v2, false)
+    } else if let Some(v1) = trimmed.strip_prefix("dpapi-stub:") {
+        (v1, true)
+    } else {
+        (trimmed, true)
+    };
     match BASE64.decode(payload) {
         Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(s) => SecretDecryptOutcome::Decrypted(s),
+            Ok(s) => SecretDecryptOutcome::Decrypted {
+                secret: Zeroizing::new(s),
+                migrated_from_v1,
+            },
             Err(_) => SecretDecryptOutcome::Failed(
                 "Key requires re-entry on this machine.".to_string(),
             ),
