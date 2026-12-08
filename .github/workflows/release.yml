@@ -69,8 +69,11 @@ jobs:
             Write-Host "Checking whether GitHub Release or git tag $tag already exists..."
             gh release view $tag *> $null
             $releaseExists = ($LASTEXITCODE -eq 0)
+            $global:LASTEXITCODE = 0
+
             git rev-parse -q --verify "refs/tags/$tag" *> $null
             $tagExists = ($LASTEXITCODE -eq 0)
+            $global:LASTEXITCODE = 0
 
             if (-not $releaseExists -and -not $tagExists) {
               break
@@ -78,6 +81,9 @@ jobs:
 
             Write-Host "Version $tag already exists. Bumping patch version automatically..."
             npm version patch --no-git-tag-version
+            if ($LASTEXITCODE -ne 0) {
+              throw "npm version patch failed with exit code $LASTEXITCODE"
+            }
             $pkg = Get-Content -Raw -Path package.json | ConvertFrom-Json
             $currentVersion = $pkg.version
             $tag = "v$currentVersion"
@@ -113,15 +119,25 @@ jobs:
               git add package-lock.json
             }
             git diff --cached --quiet
-            if ($LASTEXITCODE -ne 0) {
+            $hasStagedChanges = ($LASTEXITCODE -ne 0)
+            $global:LASTEXITCODE = 0
+            if ($hasStagedChanges) {
               git commit -m "chore(release): bump version to $tag [skip ci]"
+              if ($LASTEXITCODE -ne 0) {
+                throw "git commit failed with exit code $LASTEXITCODE"
+              }
               git push origin HEAD:main
+              if ($LASTEXITCODE -ne 0) {
+                throw "git push failed with exit code $LASTEXITCODE"
+              }
             }
           }
 
           "version=$currentVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Proceeding with signed build for OmniCommand $tag"
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Install Node dependencies
         shell: pwsh
@@ -135,6 +151,9 @@ jobs:
       - name: Verify TypeScript
         run: npx tsc --noEmit
 
+      - name: Build frontend
+        run: npm run build
+
       - name: Verify Rust crate
         run: cargo check --manifest-path src-tauri/Cargo.toml
 
@@ -145,6 +164,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          tauriScript: npx tauri
           tagName: v__VERSION__
           releaseName: OmniCommand v__VERSION__
           releaseBody: "Signed Windows release of OmniCommand v__VERSION__. Existing installations update automatically via the built-in Ed25519-verified updater."
